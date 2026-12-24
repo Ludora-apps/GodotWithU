@@ -215,6 +215,12 @@ func stop() -> void:
 func broadcast_packet(packet: PackedByteArray) -> void:
 	if packet.is_empty():
 		return
+	if packet.size() > MAX_PACKET_SIZE:
+		push_warning(
+			"[NetworkManager] Refused oversized outgoing packet: %d bytes"
+			% packet.size()
+		)
+		return
 
 	match _transport:
 		TRANSPORT_ENET:

@@ -133,8 +133,6 @@ func _undecorate(root: Node, node_path: String) -> void:
 	if not _decorated_nodes.has(node_path): return
 
 	var original_name: String = _decorated_nodes[node_path]
-	# The node might have been deleted or the path might have changed
-	# because we renamed it — try finding by the decorated name.
 	var target := root.get_node_or_null(NodePath(node_path))
 	if not target:
 		# Try every lock decoration supported by desktop and Xogot.
