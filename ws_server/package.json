@@ -5,12 +5,13 @@
   "description": "WebSocket relay server for GodotWithU.",
   "main": "ws_relay_server.js",
   "scripts": {
-    "start": "node ws_relay_server.js --auth none",
+    "start": "node ws_relay_server.js",
     "start:open": "node ws_relay_server.js --auth none",
     "start:password": "node ws_relay_server.js --auth password",
-    "start:backend": "node ws_relay_server.js --auth backend"
+    "start:backend": "node ws_relay_server.js --auth backend",
+    "test": "node test_relay.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.4"
   }
 }

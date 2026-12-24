@@ -53,9 +53,11 @@ const ANIMATION_PLAYER_SYNC_PROPERTIES := [
 ]
 
 ## Allowed base classes for remote node instantiation. Only types that
-## inherit from one of these will be accepted from the network.
+## inherit from one of these (or exact "Node") will be accepted from the network.
+## "Node" is intentionally omitted here so dangerous direct Node subclasses
+## (HTTPRequest, EditorPlugin, Window/FileDialog, etc.) cannot bypass the filter.
 const SAFE_NODE_BASES: Array[String] = [
-	"Node", "Node2D", "Node3D", "Control", "Camera2D", "Camera3D",
+	"Node2D", "Node3D", "Control", "Camera2D", "Camera3D",
 	"Light2D", "Light3D", "MeshInstance3D", "MeshInstance2D",
 	"CollisionShape2D", "CollisionShape3D", "CollisionObject2D", "CollisionObject3D",
 	"StaticBody2D", "StaticBody3D", "RigidBody2D", "RigidBody3D",
@@ -704,7 +706,6 @@ func _on_selection_changed() -> void:
 		"type": "select",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": root.scene_file_path,
 		"data": { "paths": paths },
 	}
 	_emit(action)
@@ -759,7 +760,6 @@ func _on_node_added(node: Node) -> void:
 
 	var rel_path := _clean_path(str(root.get_path_to(node)))
 	var parent_rel := _clean_path(str(root.get_path_to(parent)))
-	_node_path_cache[node.get_instance_id()] = rel_path
 
 	var locked_parent := _get_locked_path(parent_rel)
 	var locked_selection := _get_selected_locked_path()
@@ -788,7 +788,6 @@ func _on_node_added(node: Node) -> void:
 		"type": "node_add",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": root.scene_file_path,
 		"node_path": rel_path,
 		"data": add_data,
 	}
@@ -911,7 +910,6 @@ func _on_node_removed(node: Node) -> void:
 		"type": "node_delete",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": root.scene_file_path,
 		"node_path": rel_path,
 		"data": { "node_name": _clean_path(str(node.name)) },
 	}
@@ -1025,7 +1023,6 @@ func _emit_inline_resource_prop(rel_path: String, prop: String) -> void:
 		"type": "property",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": root.scene_file_path,
 		"node_path": rel_path,
 		"data": {
 			"property": prop,
@@ -1187,8 +1184,6 @@ func _resource_contains(candidate: Variant, target: Resource, depth: int = 0) ->
 ## Emit a script_attach or script_detach action when the "script"
 ## property is changed in the Inspector.
 func _handle_script_property_change(node: Node, rel_path: String, new_value: Variant) -> void:
-	var root := EditorInterface.get_edited_scene_root()
-	var scene_path: String = root.scene_file_path if root else ""
 	if new_value == null:
 		var old_script_path: String = ""
 		var old_script = node.get_script()
@@ -1198,7 +1193,6 @@ func _handle_script_property_change(node: Node, rel_path: String, new_value: Var
 			"type": "script_detach",
 			"peer_id": _peer_id,
 			"timestamp": Time.get_unix_time_from_system(),
-			"scene_path": scene_path,
 			"node_path": rel_path,
 			"data": { "script_path": old_script_path },
 		}
@@ -1225,7 +1219,6 @@ func _handle_script_property_change(node: Node, rel_path: String, new_value: Var
 		"type": "script_attach",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": scene_path,
 		"node_path": rel_path,
 		"data": {
 			"script_path": script_path,
@@ -1590,14 +1583,21 @@ func _has_property(node: Node, property_name: String) -> bool:
 	return property_name in node
 
 
+static func is_valid_remote_node_name(node_name: String) -> bool:
+	if node_name.is_empty():
+		return false
+	return node_name.find("/") == -1 \
+			and node_name.find(":") == -1 \
+			and node_name.find("@") == -1
+
+
 func _apply_node_add(action: Dictionary, root: Node) -> void:
 	var data: Dictionary = action.get("data", {})
 	var parent_rel: String = data.get("parent_path", "")
 	var node_type: String = data.get("node_type", "Node")
 	var node_name: String = data.get("node_name", "NewNode")
 
-	if node_name.is_empty() or node_name.find("/") != -1 \
-			or node_name.find(":") != -1 or node_name.find("@") != -1:
+	if not is_valid_remote_node_name(node_name):
 		push_warning("[%s] Blocked invalid remote node name: '%s'" % [TAG, node_name])
 		return
 
@@ -1675,7 +1675,8 @@ func _apply_node_add(action: Dictionary, root: Node) -> void:
 ##     longer resource retry budget so file-sync can deliver it first,
 ##   • the scene's root type is not in the node whitelist.
 func _instantiate_scene_instance(scene_path: String, action: Dictionary) -> Node:
-	if not scene_path.begins_with("res://") or ".." in scene_path:
+	if not ActionSerializerClass.is_allowed_sync_path(
+			scene_path, ActionSerializerClass.SCENE_INSTANCE_EXTENSIONS):
 		push_warning("[%s] Rejected scene instance with unsafe path: '%s'" % [TAG, scene_path])
 		return null
 
@@ -1743,7 +1744,7 @@ func _apply_node_delete(action: Dictionary, root: Node) -> void:
 func _apply_node_rename(action: Dictionary, root: Node) -> void:
 	var rel_path: String = action.get("node_path", "")
 	var new_name: String = action.get("data", {}).get("new_name", "")
-	if rel_path.is_empty() or new_name.is_empty():
+	if rel_path.is_empty() or not is_valid_remote_node_name(new_name):
 		return
 	var target: Node = _resolve_node(root, rel_path)
 	if not target:
@@ -1806,17 +1807,28 @@ func _apply_script_attach(action: Dictionary, root: Node) -> void:
 
 	if rel_path.is_empty() or script_path.is_empty():
 		return
-	if not _is_safe_script_path(script_path):
-		push_warning("[%s] Blocked unsafe script path: '%s'" % [TAG, script_path])
-		return
-	if script_content.to_utf8_buffer().size() > 2 * 1024 * 1024:
-		push_warning("[%s] Blocked oversized script content: '%s'" % [TAG, script_path])
+
+	if not ActionSerializerClass.is_allowed_sync_path(
+			script_path, ActionSerializerClass.SCRIPT_SYNC_EXTENSIONS):
+		push_warning("[%s] Rejected script_attach with unsafe or forbidden path: '%s'" % [
+			TAG, script_path])
 		return
 
 	var target: Node = _resolve_node(root, rel_path)
 	if not target:
 		_queue_pending(action)
 		return
+
+	var dir_abs := ProjectSettings.globalize_path(script_path.get_base_dir())
+	if not DirAccess.dir_exists_absolute(dir_abs):
+		DirAccess.make_dir_recursive_absolute(dir_abs)
+	if OS.get_name() != "Web" and FileAccess.file_exists(script_path):
+		var existing_file := FileAccess.open(script_path, FileAccess.READ)
+		if existing_file:
+			var existing_text := existing_file.get_as_text()
+			existing_file.close()
+			if existing_text != script_content:
+				_backup_local_file(script_path)
 
 	# Write the script file to disk so the peer has a local copy
 	var file := FileAccess.open(script_path, FileAccess.WRITE)
@@ -1992,28 +2004,6 @@ func _resolve_node(root: Node, rel_path: String) -> Node:
 			return null
 		current = child
 	return current
-
-
-func _ensure_scene_root(scene_path: String) -> Node:
-	var root := EditorInterface.get_edited_scene_root()
-	if scene_path.is_empty():
-		return root
-	if root and root.scene_file_path == scene_path:
-		return root
-	if not scene_path.begins_with("res://") \
-			or not (scene_path.ends_with(".tscn") or scene_path.ends_with(".scn")) \
-			or not ResourceLoader.exists(scene_path):
-		push_warning("[%s] Ignoring action for unavailable scene: '%s'" % [
-			TAG, scene_path])
-		return null
-
-	EditorInterface.open_scene_from_path(scene_path)
-	root = EditorInterface.get_edited_scene_root()
-	if root and root.scene_file_path == scene_path:
-		return root
-
-	push_warning("[%s] Could not activate scene: '%s'" % [TAG, scene_path])
-	return null
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -2399,7 +2389,6 @@ func _poll_transforms() -> void:
 						"type": "script_detach",
 						"peer_id": _peer_id,
 						"timestamp": Time.get_unix_time_from_system(),
-						"scene_path": root.scene_file_path,
 						"node_path": rel_path,
 						"data": { "script_path": cached_script },
 					})
@@ -2416,7 +2405,6 @@ func _poll_transforms() -> void:
 						"type": "script_attach",
 						"peer_id": _peer_id,
 						"timestamp": Time.get_unix_time_from_system(),
-						"scene_path": root.scene_file_path,
 						"node_path": rel_path,
 						"data": {
 							"script_path": current_script_path,
@@ -2695,7 +2683,6 @@ func _emit_property(rel_path: String, prop: String, value: Variant) -> bool:
 		"type": "property",
 		"peer_id": _peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"scene_path": root.scene_file_path if root else "",
 		"node_path": rel_path,
 		"data": {
 			"property": prop,
@@ -2810,16 +2797,30 @@ func _collect_children(node: Node, root: Node, result: Array[Node]) -> void:
 
 
 ## Check if a node type is safe to instantiate from a remote request.
-## Returns true if the type is in the whitelist or inherits from a whitelisted class.
+## Returns true if the type is exact "Node", in the whitelist, or inherits
+## from a whitelisted base class.
 static func _is_safe_node_type(type_name: String) -> bool:
-	if not ClassDB.class_exists(StringName(type_name)):
+	if type_name.is_empty() or not ClassDB.class_exists(StringName(type_name)):
 		return false
+	if type_name == "Node":
+		return true
+	var sn := StringName(type_name)
 	for safe_base in SAFE_NODE_BASES:
-		var sn := StringName(type_name)
 		var sb := StringName(safe_base)
 		if type_name == safe_base or ClassDB.is_parent_class(sn, sb):
 			return true
 	return false
+
+
+static func _backup_local_file(res_path: String) -> void:
+	if OS.get_name() == "Web" or not FileAccess.file_exists(res_path):
+		return
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+	var rel := res_path.trim_prefix("res://").trim_prefix("/")
+	var backup_root := ProjectSettings.globalize_path("user://godot_with_u_backup")
+	var dest := backup_root.path_join(stamp).path_join(rel)
+	DirAccess.make_dir_recursive_absolute(dest.get_base_dir())
+	DirAccess.copy_absolute(ProjectSettings.globalize_path(res_path), dest)
 
 
 # ═════════════════════════════════════════════════════════════════════

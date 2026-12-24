@@ -15,9 +15,95 @@ const RESOURCE_PATH_KEY := "resource_path"
 const RESOURCE_TYPE_KEY := "resource_type"
 const AUDIO_EXTENSIONS := [".ogg", ".wav", ".mp3"]
 const SHADER_EXTENSIONS := [".gdshader", ".gdshaderinc"]
+const SAFE_SYNC_EXTENSIONS := [
+	"gd", "gdshader", "gdshaderinc", "tscn", "scn", "tres", "res", "uid", "import",
+	"png", "jpg", "jpeg", "svg", "webp", "bmp",
+	"wav", "ogg", "mp3", "ttf", "otf", "json", "txt", "md", "csv",
+]
+const SCRIPT_SYNC_EXTENSIONS := ["gd", "gdshader", "gdshaderinc"]
+const SCENE_INSTANCE_EXTENSIONS := ["tscn", "scn"]
+const PACKED_FILE_EXTENSIONS := ["png", "jpg", "jpeg", "webp", "ogg", "mp3"]
+const FORBIDDEN_SYNC_PREFIXES := [
+	"res://addons/",
+	"res://.godot/",
+	"res://.git/",
+	"res://.import/",
+]
+const FORBIDDEN_SYNC_FILES := ["res://project.godot"]
+const BLOCKED_INLINE_RESOURCE_BASES := ["Script", "GDExtension", "PackedScene"]
+const GZIP_MIN_SIZE := 256
 ## Maximum number of inline-resource nesting levels to encode recursively.
 ## SpriteFrames → AtlasTexture → atlas image is depth 2; 4 is a safe ceiling.
 const MAX_INLINE_DEPTH: int = 4
+
+
+## Validate that a path stays strictly inside res:// with no traversal or extra scheme.
+static func is_safe_res_path(path: String) -> bool:
+	if path.is_empty() or not path.begins_with("res://"):
+		return false
+	if ".." in path or "\\" in path or path.to_utf8_buffer().has(0):
+		return false
+	var rel := path.trim_prefix("res://")
+	if rel.is_empty() or rel.begins_with("/") or ":" in rel:
+		return false
+	return true
+
+
+## Validate a project file path for file sync or script attachment.
+## Enforces res://, blocks traversal, excludes addons/project.godot/.git/.godot,
+## and enforces an extension whitelist.
+static func is_allowed_sync_path(path: String, allowed_exts: Array = []) -> bool:
+	if not is_safe_res_path(path):
+		return false
+	var lower := path.to_lower()
+	if lower in FORBIDDEN_SYNC_FILES:
+		return false
+	for prefix in FORBIDDEN_SYNC_PREFIXES:
+		if lower.begins_with(prefix) or lower == prefix.trim_suffix("/"):
+			return false
+	var ext := lower.get_extension()
+	if ext.is_empty():
+		return false
+	var whitelist: Array = allowed_exts if not allowed_exts.is_empty() else SAFE_SYNC_EXTENSIONS
+	return ext in whitelist
+
+
+## Validate a resource path (which may contain a sub-resource "::id" suffix).
+static func is_safe_resource_path(resource_path: String) -> bool:
+	if resource_path.is_empty():
+		return false
+	var base_path: String = resource_path.split("::")[0] if "::" in resource_path else resource_path
+	return is_safe_res_path(base_path)
+
+
+## Compress a byte array with gzip when larger than min_size and not already compressed.
+static func compress_bytes(
+		data: PackedByteArray, ext: String = "", min_size: int = GZIP_MIN_SIZE) -> Dictionary:
+	var lower_ext := ext.to_lower()
+	if data.size() > min_size and not (lower_ext in PACKED_FILE_EXTENSIONS):
+		var compressed := data.compress(FileAccess.COMPRESSION_GZIP)
+		if not compressed.is_empty() and compressed.size() < int(data.size() * 0.9):
+			return {"data": compressed, "gzip": true}
+	return {"data": data, "gzip": false}
+
+
+## Decompress a gzipped or plain byte array with a strict output size cap.
+static func decompress_bytes(
+		data: PackedByteArray, is_gzip: bool, max_size: int) -> Dictionary:
+	if not is_gzip:
+		if data.size() > max_size:
+			return {"ok": false, "data": PackedByteArray(), "reason": "payload exceeds size limit"}
+		return {"ok": true, "data": data, "reason": ""}
+	if data.is_empty():
+		return {"ok": false, "data": PackedByteArray(), "reason": "empty gzip payload"}
+	var raw := data.decompress_dynamic(max_size, FileAccess.COMPRESSION_GZIP)
+	if raw.is_empty() or raw.size() > max_size:
+		return {
+			"ok": false,
+			"data": PackedByteArray(),
+			"reason": "gzip decompression failed or oversized",
+		}
+	return {"ok": true, "data": raw, "reason": ""}
 
 
 ## Convert an action Dictionary → PackedByteArray for network transmission.
@@ -255,6 +341,9 @@ static func decode_property_value(value: Variant) -> Dictionary:
 
 
 static func _load_resource_path(resource_path: String, resource_type: String) -> Resource:
+	if not is_safe_resource_path(resource_path):
+		push_warning("[%s] Refused to load resource from unsafe path: '%s'" % [TAG, resource_path])
+		return null
 	var candidates: Array[String] = []
 	if not resource_type.is_empty():
 		candidates.append(resource_type)
@@ -304,11 +393,20 @@ static func _decode_inline_resource(payload: Dictionary) -> Dictionary:
 	if type_name.is_empty() or not ClassDB.class_exists(StringName(type_name)):
 		push_warning("[%s] Unknown inline resource type: '%s'" % [TAG, type_name])
 		return {"ok": false, "reason": "unknown resource type"}
-	# Security: only instantiate known Resource subclasses
+	# Security: only instantiate known Resource subclasses, never executable/scene types
 	if not ClassDB.is_parent_class(StringName(type_name), StringName("Resource")):
 		push_warning("[%s] Refused to instantiate non-Resource type: '%s'" % [TAG, type_name])
 		return {"ok": false, "reason": "not a Resource subclass"}
+	for blocked_base in BLOCKED_INLINE_RESOURCE_BASES:
+		if type_name == blocked_base \
+				or ClassDB.is_parent_class(StringName(type_name), StringName(blocked_base)):
+			push_warning("[%s] Refused to instantiate blocked Resource type: '%s'" % [
+				TAG, type_name])
+			return {"ok": false, "reason": "blocked resource type"}
 	var rp := String(payload.get(RESOURCE_PATH_KEY, ""))
+	if not rp.is_empty() and not is_safe_resource_path(rp):
+		push_warning("[%s] Ignored unsafe inline resource path: '%s'" % [TAG, rp])
+		rp = ""
 	var resource: Resource = null
 	if not rp.is_empty() and FileAccess.file_exists(rp):
 		resource = _load_resource_path(rp, type_name)

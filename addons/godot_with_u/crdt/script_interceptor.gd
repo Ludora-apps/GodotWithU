@@ -15,6 +15,7 @@ extends RefCounted
 ## 4. Echo suppression via _suppress flag
 
 signal crdt_op_generated(op: Dictionary, script_path: String)
+signal crdt_batch_generated(ops: Array, script_path: String)
 signal cursor_changed(data: Dictionary, script_path: String)
 signal active_editor_changed(code_edit: CodeEdit, script_path: String)
 signal buffer_created(script_path: String)
@@ -23,6 +24,8 @@ const CRDTTextBufferClass = preload("crdt_text_buffer.gd")
 const TAG := "ScriptInterceptor"
 const CHECK_INTERVAL_SEC := 0.5
 const CURSOR_BROADCAST_INTERVAL_SEC := 0.1
+const UNDO_GROUP_MS := 800
+const MAX_UNDO_STEPS := 200
 const SHADER_EXTENSIONS := [".gdshader", ".gdshaderinc"]
 const SHADER_EXTENSIONS_LONG_FIRST := [".gdshaderinc", ".gdshader"]
 const SHADER_CANDIDATE_KEYS := ["path", "resource_path", "script_path", "file", "file_path"]
@@ -45,6 +48,12 @@ var _last_cursor_broadcast: float = 0.0
 
 # ── CRDT buffers: one per open script (keyed by res:// path) ────────
 var _buffers: Dictionary = {}   ## script_path → CRDTTextBuffer
+
+# ── Personal Undo / Redo stacks (only local edits) ──────────────────
+var _undo_stacks: Dictionary = {}
+var _redo_stacks: Dictionary = {}
+var _last_local_edit_ms: Dictionary = {}   ## script_path -> int (ticks_msec)
+var _session_active: bool = false
 
 # ── Echo suppression ────────────────────────────────────────────────
 var _suppress: bool = false
@@ -109,6 +118,9 @@ func import_buffer_state(script_path: String, state: Dictionary) -> void:
 		buf.init(_site_id)
 		_buffers[script_path] = buf
 	buf.import_state(state)
+	_undo_stacks.erase(script_path)
+	_redo_stacks.erase(script_path)
+	_last_local_edit_ms.erase(script_path)
 
 	# If this script is currently active, update the CodeEdit
 	if script_path == _active_script_path \
@@ -142,6 +154,9 @@ func initialize_buffer_from_content(script_path: String, content: String) -> voi
 func remove_buffer(script_path: String) -> void:
 	if _buffers.has(script_path):
 		_buffers.erase(script_path)
+		_undo_stacks.erase(script_path)
+		_redo_stacks.erase(script_path)
+		_last_local_edit_ms.erase(script_path)
 		print("[%s] Removed CRDT buffer for: %s" % [TAG, script_path])
 
 
@@ -172,15 +187,21 @@ func set_sync_pending(pending: bool) -> void:
 	print("[%s] sync_pending = %s" % [TAG, pending])
 
 
-## Whether authoritative host state is still pending.
-func is_sync_pending() -> bool:
-	return _sync_pending
+func set_session_active(active: bool) -> void:
+	_session_active = active
+	if not active:
+		_undo_stacks.clear()
+		_redo_stacks.clear()
+		_last_local_edit_ms.clear()
 
 
 ## Remove ALL CRDT buffers. Called when joining so stale local buffers
 ## (bootstrapped before connecting) don't conflict with the host's state.
 func clear_all_buffers() -> void:
 	_buffers.clear()
+	_undo_stacks.clear()
+	_redo_stacks.clear()
+	_last_local_edit_ms.clear()
 	print("[%s] All CRDT buffers cleared." % TAG)
 
 
@@ -713,6 +734,8 @@ func _connect_code_edit(code_edit: CodeEdit, script_path: String) -> void:
 	# Both happen synchronously before we bootstrap or broadcast below.
 	code_edit.text_changed.connect(_on_text_changed)
 	code_edit.caret_changed.connect(_on_caret_changed)
+	if not code_edit.gui_input.is_connected(_on_code_edit_gui_input):
+		code_edit.gui_input.connect(_on_code_edit_gui_input)
 	active_editor_changed.emit(code_edit, script_path)
 
 	if not _buffers.has(script_path):
@@ -753,10 +776,28 @@ func _disconnect_code_edit() -> void:
 			_active_code_edit.text_changed.disconnect(_on_text_changed)
 		if _active_code_edit.caret_changed.is_connected(_on_caret_changed):
 			_active_code_edit.caret_changed.disconnect(_on_caret_changed)
+		if _active_code_edit.gui_input.is_connected(_on_code_edit_gui_input):
+			_active_code_edit.gui_input.disconnect(_on_code_edit_gui_input)
 
 	_active_code_edit = null
 	_active_script_path = ""
 	_cached_text = ""
+
+
+## Intercept Ctrl+Z / Ctrl+Y while connected so undo/redo only touches LOCAL edits.
+func _on_code_edit_gui_input(event: InputEvent) -> void:
+	if not _session_active or _suppress or _sync_pending:
+		return
+	if not (event is InputEventKey) or not event.pressed:
+		return
+	if _active_script_path.is_empty() or not _buffers.has(_active_script_path):
+		return
+	if event.is_action("ui_redo", true):
+		redo_local(_active_script_path)
+		_active_code_edit.accept_event()
+	elif event.is_action("ui_undo", true):
+		undo_local(_active_script_path)
+		_active_code_edit.accept_event()
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -802,18 +843,41 @@ func _on_text_changed() -> void:
 	var deleted_count := old_text.length() - prefix_len - suffix_len
 	var inserted_count := new_text.length() - prefix_len - suffix_len
 
-	# ── Generate CRDT operations ─────────────────────────────────
+	# ── Generate CRDT operations (single batch) ──────────────────
+	var ops: Array[Dictionary] = []
+	var inv_records: Array[Dictionary] = []
+
 	# Process deletes first (from right to left to keep indices stable)
 	for i in range(deleted_count - 1, -1, -1):
-		var op: Dictionary = buf.local_delete(prefix_len + i)
+		var del_idx := prefix_len + i
+		var atom_before: Dictionary = buf.get_atom_at(del_idx)
+		var op: Dictionary = buf.local_delete(del_idx)
 		if not op.is_empty():
-			crdt_op_generated.emit(op, _active_script_path)
+			ops.append(op)
+			if not atom_before.is_empty():
+				inv_records.push_front({
+					"kind": "reinsert",
+					"pos": atom_before["pos"],
+					"char": atom_before["char"],
+				})
 
 	# Then inserts (left to right)
 	for i in range(inserted_count):
 		var ch: String = new_text[prefix_len + i]
 		var op: Dictionary = buf.local_insert(prefix_len + i, ch)
-		crdt_op_generated.emit(op, _active_script_path)
+		ops.append(op)
+		inv_records.push_front({
+			"kind": "delete_id",
+			"site": op["site"],
+			"clock": op["clock"],
+			"pos": (op["pos"] as Array).duplicate(),
+		})
+
+	if not inv_records.is_empty():
+		_record_undo_step(_active_script_path, inv_records)
+
+	if not ops.is_empty():
+		crdt_batch_generated.emit(ops, _active_script_path)
 
 	_cached_text = new_text
 	# Emit the cursor position NOW, after all CRDT ops, so the receiving peer
@@ -847,8 +911,215 @@ func _on_caret_changed() -> void:
 
 
 # ═════════════════════════════════════════════════════════════════════
+#  Personal Undo / Redo (CRDT-native, never undoes remote peers)
+# ═════════════════════════════════════════════════════════════════════
+
+func _record_undo_step(script_path: String, inv_records: Array[Dictionary]) -> void:
+	if not _undo_stacks.has(script_path):
+		_undo_stacks[script_path] = []
+	var stack: Array = _undo_stacks[script_path]
+	var now_ms := Time.get_ticks_msec()
+	var prev_ms: int = int(_last_local_edit_ms.get(script_path, -100000))
+	if not stack.is_empty() and (now_ms - prev_ms) < UNDO_GROUP_MS:
+		var top: Array = stack.pop_back()
+		var merged: Array = []
+		merged.append_array(inv_records)
+		merged.append_array(top)
+		stack.append(merged)
+	else:
+		stack.append(inv_records)
+		if stack.size() > MAX_UNDO_STEPS:
+			stack.remove_at(0)
+	_redo_stacks[script_path] = []
+	_last_local_edit_ms[script_path] = now_ms
+
+
+func undo_local(script_path: String = "") -> bool:
+	var target_path := script_path if not script_path.is_empty() else _active_script_path
+	return _apply_history_step(target_path, _undo_stacks, _redo_stacks)
+
+
+func redo_local(script_path: String = "") -> bool:
+	var target_path := script_path if not script_path.is_empty() else _active_script_path
+	return _apply_history_step(target_path, _redo_stacks, _undo_stacks)
+
+
+func _apply_history_step(script_path: String, from_map: Dictionary, to_map: Dictionary) -> bool:
+	if script_path.is_empty() or not _buffers.has(script_path):
+		return false
+	var from_stack: Array = from_map.get(script_path, [])
+	if from_stack.is_empty():
+		return false
+
+	var buf: RefCounted = _buffers[script_path]
+	while not from_stack.is_empty():
+		var step: Array = from_stack.pop_back()
+		var out_ops: Array[Dictionary] = []
+		var reverse_step: Array[Dictionary] = []
+		var last_spot: int = -1
+
+		for rec in step:
+			var kind := String(rec.get("kind", ""))
+			if kind == "delete_id":
+				var del_res: Dictionary = buf.delete_atom_by_id(
+					String(rec.get("site", "")),
+					int(rec.get("clock", 0)),
+					rec.get("pos", [])
+				)
+				if del_res.is_empty():
+					continue
+				last_spot = int(del_res.get("_doc_index", 0))
+				out_ops.append({
+					"op": "delete",
+					"pos": del_res["pos"],
+					"site": del_res["site"],
+					"clock": del_res["clock"],
+				})
+				reverse_step.push_front({
+					"kind": "reinsert",
+					"pos": del_res["pos"],
+					"char": del_res["char"],
+				})
+			elif kind == "reinsert":
+				var ins_res: Dictionary = buf.reinsert_at_position(
+					rec.get("pos", []),
+					String(rec.get("char", ""))
+				)
+				if ins_res.is_empty():
+					continue
+				last_spot = int(ins_res.get("_doc_index", 0)) + String(ins_res.get("char", "")).length()
+				out_ops.append({
+					"op": "insert",
+					"pos": ins_res["pos"],
+					"site": ins_res["site"],
+					"clock": ins_res["clock"],
+					"char": ins_res["char"],
+				})
+				reverse_step.push_front({
+					"kind": "delete_id",
+					"site": ins_res["site"],
+					"clock": ins_res["clock"],
+					"pos": (ins_res["pos"] as Array).duplicate(),
+				})
+
+		if out_ops.is_empty():
+			continue
+
+		if not to_map.has(script_path):
+			to_map[script_path] = []
+		(to_map[script_path] as Array).append(reverse_step)
+		_last_local_edit_ms[script_path] = -100000
+
+		var new_text: String = buf.get_text()
+		if script_path == _active_script_path \
+				and _active_code_edit \
+				and is_instance_valid(_active_code_edit):
+			_suppress = true
+			var scroll_v := _active_code_edit.scroll_vertical
+			var scroll_h := _active_code_edit.scroll_horizontal
+			_set_code_edit_text_fast(_active_code_edit, _cached_text, new_text)
+			if last_spot >= 0:
+				var lc := _flat_to_line_col(new_text, last_spot)
+				var max_line := maxi(0, _active_code_edit.get_line_count() - 1)
+				_active_code_edit.set_caret_line(mini(lc[0], max_line))
+				_active_code_edit.set_caret_column(lc[1])
+			_active_code_edit.scroll_vertical = scroll_v
+			_active_code_edit.scroll_horizontal = scroll_h
+			_cached_text = new_text
+			_suppress = false
+			cursor_changed.emit({
+				"line": _active_code_edit.get_caret_line(),
+				"column": _active_code_edit.get_caret_column(),
+			}, script_path)
+
+		crdt_batch_generated.emit(out_ops, script_path)
+		return true
+
+	return false
+
+
+# ═════════════════════════════════════════════════════════════════════
 #  Remote CRDT Operations → Apply to CodeEdit
 # ═════════════════════════════════════════════════════════════════════
+
+## Apply a batch of incoming remote CRDT ops in one editor update pass.
+func apply_remote_batch(ops: Array, script_path: String) -> void:
+	if ops.is_empty() or script_path.is_empty():
+		return
+	if ops.size() == 1 and ops[0] is Dictionary:
+		apply_remote_op(ops[0], script_path)
+		return
+
+	if not _buffers.has(script_path):
+		var new_buf := CRDTTextBufferClass.new()
+		new_buf.init(_site_id)
+		_buffers[script_path] = new_buf
+
+	var buf: RefCounted = _buffers[script_path]
+	var is_active := (
+		script_path == _active_script_path
+		and _active_code_edit != null
+		and is_instance_valid(_active_code_edit)
+	)
+	var caret_flat := -1
+	if is_active:
+		caret_flat = _line_col_to_flat(
+			_cached_text,
+			_active_code_edit.get_caret_line(),
+			_active_code_edit.get_caret_column()
+		)
+
+	var applied := 0
+	for raw_op in ops:
+		if not (raw_op is Dictionary):
+			continue
+		var op: Dictionary = raw_op
+		var op_type := String(op.get("op", ""))
+		var doc_index := -1
+		if op_type == "insert":
+			doc_index = buf.remote_insert(op)
+			if doc_index >= 0:
+				applied += 1
+				if caret_flat >= 0 and doc_index <= caret_flat:
+					caret_flat += String(op.get("char", "")).length()
+		elif op_type == "delete":
+			doc_index = buf.remote_delete(op)
+			if doc_index >= 0:
+				applied += 1
+				if caret_flat >= 0 and doc_index < caret_flat:
+					caret_flat = maxi(0, caret_flat - 1)
+
+	if applied == 0 or not is_active:
+		return
+
+	var expected_text: String = buf.get_text()
+	_suppress = true
+	_active_code_edit.begin_complex_operation()
+	var scroll_v := _active_code_edit.scroll_vertical
+	var scroll_h := _active_code_edit.scroll_horizontal
+	_set_code_edit_text_fast(_active_code_edit, _cached_text, expected_text)
+	if caret_flat >= 0:
+		var lc := _flat_to_line_col(expected_text, caret_flat)
+		var max_line := maxi(0, _active_code_edit.get_line_count() - 1)
+		_active_code_edit.set_caret_line(mini(lc[0], max_line))
+		_active_code_edit.set_caret_column(lc[1])
+	_active_code_edit.scroll_vertical = scroll_v
+	_active_code_edit.scroll_horizontal = scroll_h
+	_cached_text = expected_text
+	_active_code_edit.end_complex_operation()
+	_suppress = false
+
+
+## Line-by-line CodeEdit update when line count is unchanged (avoids full re-highlight lag).
+static func _set_code_edit_text_fast(ce: CodeEdit, old_text: String, new_text: String) -> void:
+	var a := old_text.split("\n")
+	var b := new_text.split("\n")
+	if a.size() != b.size() or ce.get_line_count() != b.size() or new_text.contains("\r"):
+		ce.text = new_text
+		return
+	for i in range(b.size()):
+		if a[i] != b[i]:
+			ce.set_line(i, b[i])
 
 ## Apply an incoming remote CRDT operation to the local buffer and
 ## CodeEdit using surgical text operations (insert/remove) instead of

@@ -9,6 +9,7 @@ extends Control
 signal host_requested(config: Dictionary)
 signal join_requested(config: Dictionary)
 signal stop_requested()
+signal copy_invite_requested()
 signal auth_requested(settings: Dictionary, password: String)
 signal generate_token_requested(settings: Dictionary)
 signal refresh_rooms_requested()
@@ -38,6 +39,8 @@ var _peer_list: ItemList
 var _host_btn: Button
 var _join_btn: Button
 var _stop_btn: Button
+var _invite_btn: Button
+var _file_status_label: Label
 var _peer_name_input: LineEdit
 var _transport_select: OptionButton
 var _transport_label: Label
@@ -245,6 +248,19 @@ func _build_ui() -> void:
 	_stop_btn.disabled = true
 	_stop_btn.pressed.connect(func(): stop_requested.emit())
 	bh.add_child(_stop_btn)
+
+	_invite_btn = Button.new()
+	_invite_btn.text = "Copy invite link"
+	_invite_btn.tooltip_text = "Copy a /join/<room> link for an open relay"
+	_invite_btn.visible = false
+	_invite_btn.pressed.connect(func(): copy_invite_requested.emit())
+	main.add_child(_invite_btn)
+
+	_file_status_label = Label.new()
+	_file_status_label.text = ""
+	_file_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_file_status_label.add_theme_color_override("font_color", TONE_INFO)
+	main.add_child(_file_status_label)
 
 	main.add_child(HSeparator.new())
 
@@ -826,6 +842,7 @@ func set_connected(mode: String) -> void:
 	elif not room_id.is_empty():
 		bbcode += " [color=#888888]%s[/color]" % room_id
 	_status_label.text = bbcode
+	_refresh_invite_button_visibility()
 
 
 func show_warning(message: String) -> void:
@@ -839,10 +856,50 @@ func show_connection_dropped() -> void:
 	_status_label.text = "[color=#ff7373]Status: Connection lost[/color]"
 
 
+func show_reconnecting(message: String = "Connection lost, reconnecting...") -> void:
+	if _host_btn != null:
+		_host_btn.disabled = true
+	if _join_btn != null:
+		_join_btn.disabled = true
+	if _stop_btn != null:
+		_stop_btn.disabled = false
+	_status_label.text = "[color=#ffb233]Status: %s[/color]" % message
+
+
+func set_file_sync_status(text: String) -> void:
+	if _file_status_label != null:
+		_file_status_label.text = text
+
+
+func configure_websocket_fields(server_url: String, room: String, peer_name: String = "") -> void:
+	if _transport_select != null:
+		_transport_select.select(1)
+	if not server_url.strip_edges().is_empty():
+		_ws_url = server_url.strip_edges()
+	_sync_transport_fields()
+	if _room_input != null and not room.strip_edges().is_empty():
+		_room_input.text = room.strip_edges()
+	if _peer_name_input != null and not peer_name.strip_edges().is_empty():
+		_peer_name_input.text = peer_name.strip_edges()
+
+
+func _refresh_invite_button_visibility() -> void:
+	if _invite_btn == null:
+		return
+	var in_session := _stop_btn != null and not _stop_btn.disabled
+	var is_ws := _get_selected_transport() == TRANSPORT_WEBSOCKET
+	var mode := relay_auth_mode_for(_ws_url) if has_method("relay_auth_mode_for") else ""
+	_invite_btn.visible = in_session and is_ws and (mode == RELAY_AUTH_NONE)
+
+
 func set_disconnected() -> void:
 	_stop_btn.disabled = true
 	_port_input.editable = true
 	_status_label.text = "[color=#ff7373]Status: Offline[/color]"
+	if _invite_btn != null:
+		_invite_btn.visible = false
+	if _file_status_label != null:
+		_file_status_label.text = ""
 	if _peer_list:
 		_peer_list.clear()
 	if _auto_filled:

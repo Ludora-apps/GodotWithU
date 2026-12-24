@@ -70,7 +70,21 @@ const ANIMATION_PLAYER_SYNC_PROPERTIES := [
 ]
 ## Minimum delay between two same-file collision toasts for one peer and file.
 const _SAME_FILE_NOTIFY_COOLDOWN := 120.0
-const FILE_SYNC_SIZE_LIMIT := 4 * 1024 * 1024  ## 4 MB max per file
+const FILE_SYNC_SIZE_LIMIT := 8 * 1024 * 1024  ## 8 MB max per file
+const FILE_REQUEST_BATCH_SIZE := 32
+const RECONNECT_FIRST_DELAY_SEC := 1.0
+const RECONNECT_RETRY_DELAY_SEC := 3.0
+const RECONNECT_MAX_DURATION_SEC := 60.0
+const VIEWPORT_PEER_COLORS: Array[Color] = [
+	Color(0.2, 0.6, 1.0),
+	Color(1.0, 0.4, 0.3),
+	Color(0.3, 0.8, 0.3),
+	Color(1.0, 0.7, 0.2),
+	Color(0.7, 0.4, 1.0),
+	Color(0.2, 0.8, 0.8),
+	Color(1.0, 0.5, 0.7),
+	Color(0.8, 0.8, 0.3),
+]
 
 # ── State ────────────────────────────────────────────────────────────
 var _network_manager: RefCounted = null
@@ -94,6 +108,12 @@ var _current_room: String = ""
 var _current_relay_url: String = ""
 var _connected_transport_peer_count: int = 0
 var _last_selection_heartbeat_msec: int = 0
+var _last_connection_config: Dictionary = {}
+var _last_connection_mode: String = ""
+var _reconnecting: bool = false
+var _reconnect_started_at: float = 0.0
+var _reconnect_next_attempt_at: float = 0.0
+var _reconnect_attempts: int = 0
 
 ## Timestamp when _sync_pending was set; used for timeout fallback.
 var _sync_pending_since: float = 0.0
@@ -105,6 +125,8 @@ var _peer_names: Dictionary = {}   ## peer_id → display name
 ## Which scene each peer currently has open (peer_id → scene_file_path).
 ## Updated when a scene_opened packet is received from a peer.
 var _peer_scenes: Dictionary = {}  ## peer_id → scene_path
+## Which nodes each peer currently has selected (peer_id -> Array[String]).
+var _peer_selections: Dictionary = {}
 ## Which GDScript file each peer currently has open in the script editor.
 ## Updated when a script_opened packet is received from a peer.
 var _peer_scripts: Dictionary = {}  ## peer_id → script_path
@@ -114,11 +136,13 @@ var _local_open_script: String = ""
 var _same_file_notified: Dictionary = {}  ## String → float
 
 # ── File sync ────────────────────────────────────────────────────────
-## Snapshot of all res:// file paths when we connected; diffed on each
-## filesystem_changed to detect creates, deletes and renames.
-var _file_snapshot: Dictionary = {}       ## res:// path → true
+## Snapshot of res:// file paths: path -> { "mtime": int, "md5": String }.
+var _file_snapshot: Dictionary = {}
 ## Paths received from the network — suppresses echoing them back.
 var _received_file_paths: Dictionary = {} ## path → true
+var _pending_file_downloads: Dictionary = {}   ## path -> true
+var _initial_sync_scan_pending: bool = false
+var _initial_sync_host_scene: String = ""
 
 # ── Incoming packets ─────────────────────────────────────────────────
 ## Packets read from the transport but not applied yet ([net_id, bytes] pairs).
@@ -152,10 +176,12 @@ func _enter_tree() -> void:
 	EditorInterface.get_resource_filesystem().filesystem_changed.connect(_on_filesystem_changed)
 	scene_changed.connect(_on_own_scene_changed)
 	Engine.set_meta(SHARED_META_KEY, self)
+	set_force_draw_over_forwarding_enabled()
 	print("[%s] Ready — use the dock panel to Join." % PLUGIN_NAME)
 
 	# Attempt silent authentication using any token saved by the Cloud addon.
 	_try_silent_authenticate()
+	_auto_join.call_deferred()
 
 
 func _init_locking() -> bool:
@@ -184,6 +210,7 @@ func _init_interceptors() -> bool:
 		return false
 	_script_sync.init(self, _local_peer_id)
 	_script_sync.crdt_op_generated.connect(_on_crdt_op)
+	_script_sync.crdt_batch_generated.connect(_on_crdt_batch)
 	_script_sync.cursor_changed.connect(_on_cursor_changed)
 	_script_sync.active_editor_changed.connect(_on_active_editor_changed)
 	_script_sync.buffer_created.connect(_on_buffer_created)
@@ -276,7 +303,10 @@ func _exit_tree() -> void:
 		_interceptor = null
 
 	if _script_sync:
-		_script_sync.crdt_op_generated.disconnect(_on_crdt_op)
+		if _script_sync.crdt_op_generated.is_connected(_on_crdt_op):
+			_script_sync.crdt_op_generated.disconnect(_on_crdt_op)
+		if _script_sync.crdt_batch_generated.is_connected(_on_crdt_batch):
+			_script_sync.crdt_batch_generated.disconnect(_on_crdt_batch)
 		_script_sync.cursor_changed.disconnect(_on_cursor_changed)
 		_script_sync.active_editor_changed.disconnect(_on_active_editor_changed)
 		_script_sync.buffer_created.disconnect(_on_buffer_created)
@@ -315,13 +345,13 @@ func _exit_tree() -> void:
 # ═════════════════════════════════════════════════════════════════════
 
 func _do_host(config: Dictionary) -> void:
-	if _mode != "": return
+	if _mode != "" and not _reconnecting: return
 	var relay_token := _relay_token(config)
 
 	_network_manager = _instantiate_addon_script(
 		"sync/network_manager.gd", "NetworkManager") as RefCounted
 	if _network_manager == null:
-		if _dock: _dock.set_disconnected()
+		if not _reconnecting and _dock: _dock.set_disconnected()
 		return
 	_local_peer_name = _sanitize_peer_name(String(config.get("peer_name", "")))
 	var transport := String(config.get("transport", NETWORK_TRANSPORT_WEBSOCKET))
@@ -348,7 +378,7 @@ func _do_host(config: Dictionary) -> void:
 		print("[%s] Hosting on port %d — peer_id: %s" % [PLUGIN_NAME, port, _local_peer_id])
 
 	if err != OK:
-		if _dock: _dock.set_disconnected()
+		if not _reconnecting and _dock: _dock.set_disconnected()
 		_network_manager = null
 		return
 
@@ -356,11 +386,17 @@ func _do_host(config: Dictionary) -> void:
 	_network_manager.peer_disconnected.connect(_on_peer_disconnected)
 	_network_manager.relay_auth_mode_received.connect(_on_relay_auth_mode_received)
 	_mode = "host"
+	_reconnecting = false
+	_reconnect_attempts = 0
+	_last_connection_mode = "host"
+	_last_connection_config = config.duplicate(true)
 	_current_room = String(config.get("room", "")).strip_edges()
 	_connected_transport_peer_count = 0
 	_last_selection_heartbeat_msec = 0
 	_gwu_ping_ticks = 0
 	_file_snapshot = _scan_all_files()
+	if _script_sync:
+		_script_sync.set_session_active(true)
 
 	if _dock:
 		_dock.set_connected(status_text)
@@ -370,7 +406,7 @@ func _do_host(config: Dictionary) -> void:
 
 
 func _do_join(config: Dictionary) -> void:
-	if _mode != "": return
+	if _mode != "" and not _reconnecting: return
 	var relay_token := _relay_token(config)
 
 	_local_peer_name = _sanitize_peer_name(String(config.get("peer_name", "")))
@@ -388,7 +424,7 @@ func _do_join(config: Dictionary) -> void:
 	_network_manager = _instantiate_addon_script(
 		"sync/network_manager.gd", "NetworkManager") as RefCounted
 	if _network_manager == null:
-		if _dock: _dock.set_disconnected()
+		if not _reconnecting and _dock: _dock.set_disconnected()
 		if _script_sync:
 			_script_sync.set_sync_pending(false)
 		_sync_pending_since = 0.0
@@ -419,7 +455,7 @@ func _do_join(config: Dictionary) -> void:
 		print("[%s] Joined host at %s:%d — peer_id: %s" % [PLUGIN_NAME, ip, port, _local_peer_id])
 
 	if err != OK:
-		if _dock: _dock.set_disconnected()
+		if not _reconnecting and _dock: _dock.set_disconnected()
 		_network_manager = null
 		if _script_sync:
 			_script_sync.set_sync_pending(false)
@@ -431,11 +467,17 @@ func _do_join(config: Dictionary) -> void:
 	_network_manager.role_assigned.connect(_on_network_role_assigned)
 	_network_manager.relay_auth_mode_received.connect(_on_relay_auth_mode_received)
 	_mode = "join"
+	_reconnecting = false
+	_reconnect_attempts = 0
+	_last_connection_mode = "join"
+	_last_connection_config = config.duplicate(true)
 	_current_room = String(config.get("room", "")).strip_edges()
 	_connected_transport_peer_count = 0
 	_last_selection_heartbeat_msec = 0
 	_gwu_ping_ticks = 0
 	_file_snapshot = _scan_all_files()
+	if _script_sync:
+		_script_sync.set_session_active(true)
 
 	if _dock:
 		_dock.set_connected(status_text)
@@ -481,12 +523,46 @@ func _resync_after_promotion() -> void:
 	_send_initial_state(0)
 
 
-## Called automatically when the underlying transport closes while a session
-## is active (internet loss, relay restart, etc.).
-## Shows a Godot toast, notifies the manager, and tears down the session.
+## Called automatically when the underlying transport closes unexpectedly while
+## a session is active. In WebSocket mode, retries automatically with backoff
+## (1 s then 3 s, up to 60 s); auth refusals go through _on_relay_rejected().
 func _on_connection_dropped() -> void:
+	var can_reconnect := (
+		not _last_connection_config.is_empty()
+		and String(_last_connection_config.get("transport", "")) == NETWORK_TRANSPORT_WEBSOCKET
+		and (_last_connection_mode == "host" or _last_connection_mode == "join")
+	)
+	if can_reconnect:
+		var now := Time.get_unix_time_from_system()
+		if not _reconnecting:
+			_reconnecting = true
+			_reconnect_started_at = now
+			_reconnect_attempts = 0
+			print("[%s] Connection dropped — starting WebSocket auto-reconnect." % PLUGIN_NAME)
+			if Engine.is_editor_hint():
+				var toaster := EditorInterface.get_editor_toaster()
+				if toaster:
+					toaster.push_toast(
+						"Connection lost, reconnecting...",
+						EditorToaster.SEVERITY_WARNING
+					)
+		if now - _reconnect_started_at >= RECONNECT_MAX_DURATION_SEC:
+			print("[%s] WebSocket auto-reconnect timed out after %.0fs." % [
+				PLUGIN_NAME, RECONNECT_MAX_DURATION_SEC])
+			_post_disconnection_event()
+			_do_stop(false)
+			if _dock:
+				_dock.show_connection_dropped()
+			return
+		var delay := RECONNECT_FIRST_DELAY_SEC if _reconnect_attempts == 0 else RECONNECT_RETRY_DELAY_SEC
+		_reconnect_attempts += 1
+		_reconnect_next_attempt_at = now + delay
+		_do_stop(true)
+		if _dock:
+			_dock.show_reconnecting("Connection lost, reconnecting... (#%d)" % _reconnect_attempts)
+		return
+
 	print("[%s] ⚡ Connection dropped — stopping sync." % PLUGIN_NAME)
-	# Godot editor toast
 	if Engine.is_editor_hint():
 		var toaster := EditorInterface.get_editor_toaster()
 		if toaster:
@@ -495,13 +571,36 @@ func _on_connection_dropped() -> void:
 				EditorToaster.SEVERITY_ERROR,
 				"La connexion au serveur relais a été perdue. La synchronisation est arrêtée automatiquement."
 			)
-	# Notify the manager so all project members see a toast
 	_post_disconnection_event()
-	# Tear down the session (sets dock to red "Offline")
-	_do_stop()
-	# Override the generic "Offline" message with a specific disconnection label
+	_do_stop(false)
 	if _dock:
 		_dock.show_connection_dropped()
+
+
+func _attempt_reconnect() -> void:
+	if not _reconnecting or _last_connection_config.is_empty():
+		return
+	var now := Time.get_unix_time_from_system()
+	if now - _reconnect_started_at >= RECONNECT_MAX_DURATION_SEC:
+		_post_disconnection_event()
+		_do_stop(false)
+		if _dock:
+			_dock.show_connection_dropped()
+		return
+	if now < _reconnect_next_attempt_at:
+		return
+	print("[%s] Reconnect attempt #%d (%s)..." % [
+		PLUGIN_NAME, _reconnect_attempts, _last_connection_mode])
+	var cfg := _last_connection_config.duplicate(true)
+	if _last_connection_mode == "host":
+		_do_host(cfg)
+	else:
+		_do_join(cfg)
+	if _mode == "":
+		_reconnect_attempts += 1
+		_reconnect_next_attempt_at = Time.get_unix_time_from_system() + RECONNECT_RETRY_DELAY_SEC
+		if _dock:
+			_dock.show_reconnecting("Connection lost, reconnecting... (#%d)" % _reconnect_attempts)
 
 
 ## The relay refused the join: no credential, a wrong one, or no access to the
@@ -513,7 +612,7 @@ func _on_relay_rejected(rejection: Dictionary) -> void:
 	var relay_url := _current_relay_url
 	print("[%s] Relay refused the join (%s): %s" % [
 		PLUGIN_NAME, code, String(rejection.get("message", ""))])
-	_do_stop()
+	_do_stop(false)
 	var message := ""
 	match code:
 		"auth_invalid":
@@ -533,6 +632,8 @@ func _on_relay_rejected(rejection: Dictionary) -> void:
 func _on_relay_auth_mode_received(mode: String) -> void:
 	if _dock:
 		_dock.remember_relay_auth_mode(_current_relay_url, mode)
+		if _dock.has_method("_refresh_invite_button_visibility"):
+			_dock.call("_refresh_invite_button_visibility")
 
 
 ## Fire-and-forget: POST a disconnection event to the backend so all project
@@ -543,9 +644,17 @@ func _post_disconnection_event() -> void:
 	_auth_client.post_disconnection_event(_current_room, _local_peer_name)
 
 
-func _do_stop() -> void:
+func _do_stop(preserve_reconnect: bool = false) -> void:
+	if not preserve_reconnect:
+		_reconnecting = false
+		_reconnect_started_at = 0.0
+		_reconnect_next_attempt_at = 0.0
+		_reconnect_attempts = 0
+		_last_connection_config.clear()
+		_last_connection_mode = ""
+
 	# Notify the backend that this peer is going offline before tearing down.
-	if _has_active_session() and _auth_client != null:
+	if not preserve_reconnect and _has_active_session() and _auth_client != null:
 		if _dock == null or _dock.is_activity_ping_enabled():
 			_send_gwu_activity_ping(true)
 	_gwu_ping_ticks = 0
@@ -558,9 +667,13 @@ func _do_stop() -> void:
 	_net_id_to_peer_id.clear()
 	_peer_names.clear()
 	_peer_scenes.clear()
+	_peer_selections.clear()
 	_peer_scripts.clear()
 	_file_snapshot.clear()
 	_received_file_paths.clear()
+	_pending_file_downloads.clear()
+	_initial_sync_scan_pending = false
+	_initial_sync_host_scene = ""
 	_same_file_notified.clear()
 	_inbox.clear()
 	_inbox_pos = 0
@@ -570,6 +683,7 @@ func _do_stop() -> void:
 	_sync_pending_since = 0.0
 	if _script_sync:
 		_script_sync.set_sync_pending(false)
+		_script_sync.set_session_active(false)
 	_refresh_dock_session_state()
 
 	# Release ALL remote locks — we're disconnected, no peer is valid
@@ -578,7 +692,9 @@ func _do_stop() -> void:
 			if locking_peer != _local_peer_id:
 				_lock_manager.release_all_for_peer(locking_peer)
 
-	if _dock:
+	update_overlays()
+
+	if _dock and not preserve_reconnect:
 		_dock.set_disconnected()
 		_dock.update_info("v%s" % PLUGIN_VERSION)
 
@@ -610,6 +726,10 @@ func _process(_delta: float) -> void:
 
 
 func _process_network_tick() -> void:
+	if _reconnecting and _mode == "":
+		_attempt_reconnect()
+		return
+
 	# Detect unexpected disconnection (transport died while a session was active).
 	# A relay that refused the join closes too, but that is not a lost session.
 	if _mode != "" and _network_manager != null and not _network_manager.is_active():
@@ -842,7 +962,15 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 			print("[%s] Handshake received from %s" % [
 				PLUGIN_NAME, _peer_display_name(sender_peer_id, sender_peer_name)])
 			_check_peer_protocol(sender_peer_id, sender_peer_name, action)
-		"select", "property", "node_add", "node_delete", "node_rename", "node_reorder", "scene_guides":
+		"select":
+			if not sender_peer_id.is_empty():
+				var sel_paths = action.get("data", {}).get("paths", [])
+				if sel_paths is Array:
+					_peer_selections[sender_peer_id] = (sel_paths as Array).duplicate()
+					update_overlays()
+			if _interceptor:
+				_interceptor.apply_remote_action(action)
+		"property", "node_add", "node_delete", "node_rename", "node_reorder", "scene_guides":
 			if VERBOSE_PACKET_LOG:
 				print("[%s] APPLYING: %s" % [PLUGIN_NAME, action.get("type")])
 			if _interceptor:
@@ -855,7 +983,8 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 				for entry in action.get("data", {}).get("nodes", []):
 					var attached: Dictionary = entry.get("script", {})
 					var state_script_path: String = attached.get("script_path", "")
-					if not state_script_path.is_empty():
+					if not state_script_path.is_empty() and ActionSerializerClass.is_allowed_sync_path(
+							state_script_path, ActionSerializerClass.SCRIPT_SYNC_EXTENSIONS):
 						_script_sync.initialize_buffer_from_content(
 							state_script_path, String(attached.get("script_content", "")))
 		"script_detach":
@@ -876,19 +1005,29 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 				var attach_data: Dictionary = action.get("data", {})
 				var spath: String = attach_data.get("script_path", "")
 				var scontent: String = attach_data.get("script_content", "")
-				if not spath.is_empty():
+				if not spath.is_empty() and ActionSerializerClass.is_allowed_sync_path(
+						spath, ActionSerializerClass.SCRIPT_SYNC_EXTENSIONS):
 					_script_sync.initialize_buffer_from_content(spath, scontent)
 		"crdt":
-			if _script_sync and _script_sync.is_sync_pending():
-				print("[%s] Ignoring crdt op until host sync arrives" % PLUGIN_NAME)
-			elif _script_sync:
+			if _script_sync:
 				_script_sync.apply_remote_op(
 					action.get("data", {}),
 					action.get("node_path", "")
 				)
+		"crdt_batch":
+			if _script_sync:
+				var batch_ops = action.get("data", {}).get("ops", [])
+				if batch_ops is Array:
+					_script_sync.apply_remote_batch(
+						batch_ops,
+						action.get("node_path", "")
+					)
 		"crdt_sync":
 			if _script_sync:
 				var sync_path: String = action.get("node_path", "")
+				var decoded_state := _decode_crdt_sync_state(action)
+				if decoded_state.is_empty():
+					return
 				# Track that this sender has a buffer for this script path.
 				if not sender_peer_id.is_empty() and not sync_path.is_empty():
 					_peer_scripts[sender_peer_id] = sync_path
@@ -901,22 +1040,14 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 					if _script_sync.has_buffer(sync_path):
 						var state: Dictionary = _script_sync.export_buffer(sync_path)
 						if not state.is_empty():
-							var reply := {
-								"type": "crdt_sync",
-								"peer_id": _local_peer_id,
-								"timestamp": Time.get_unix_time_from_system(),
-								"node_path": sync_path,
-								"data": state,
-							}
-							_send_packet(ActionSerializerClass.serialize(reply))
+							_send_packet(ActionSerializerClass.serialize(
+								_build_crdt_sync_action(sync_path, state)))
 					else:
 						# Host has no buffer — accept the client's buffer
-						_script_sync.import_buffer_state(
-							sync_path, action.get("data", {}))
+						_script_sync.import_buffer_state(sync_path, decoded_state)
 				else:
 					# Clients always accept crdt_sync (host is authoritative)
-					_script_sync.import_buffer_state(
-						sync_path, action.get("data", {}))
+					_script_sync.import_buffer_state(sync_path, decoded_state)
 					# Host's sync arrived — client can now generate ops safely
 					_script_sync.set_sync_pending(false)
 					_sync_pending_since = 0.0
@@ -939,14 +1070,7 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 				if _script_sync.has_buffer(opened_script):
 					var state: Dictionary = _script_sync.export_buffer(opened_script)
 					if not state.is_empty():
-						var reply := {
-							"type": "crdt_sync",
-							"peer_id": _local_peer_id,
-							"peer_name": _local_peer_name,
-							"timestamp": Time.get_unix_time_from_system(),
-							"node_path": opened_script,
-							"data": state,
-						}
+						var reply := _build_crdt_sync_action(opened_script, state)
 						if _mode == "host":
 							var net_id := _get_net_id_for_peer(sender_peer_id)
 							if net_id != -1:
@@ -957,29 +1081,17 @@ func _on_relay_message(sender_net_id: int, data: PackedByteArray) -> void:
 							_send_packet(ActionSerializerClass.serialize(reply))
 						print("[%s] Sent crdt_sync for '%s' to peer who just opened it" % [
 							PLUGIN_NAME, opened_script])
+		"file_manifest":
+			_handle_file_manifest(sender_net_id, action)
+		"file_request":
+			_handle_file_request(sender_net_id, action)
 		"file_create":
-			var fc_path: String = action.get("data", {}).get("path", "")
-			var fc_ok := false
-			if _dock:
-				if _dock.is_all_sync_enabled():
-					fc_ok = true
-				elif _is_scene_file(fc_path) and _dock.is_file_sync_enabled():
-					fc_ok = true
-				elif _is_gd_file(fc_path) and _dock.is_gd_sync_enabled():
-					fc_ok = true
-			if fc_ok:
+			var fc_path: String = String(action.get("data", {}).get("path", ""))
+			if _is_file_sync_permitted_for_path(fc_path):
 				_apply_file_create(action)
 		"file_delete":
-			var fd_path: String = action.get("data", {}).get("path", "")
-			var fd_ok := false
-			if _dock:
-				if _dock.is_all_sync_enabled():
-					fd_ok = true
-				elif _is_scene_file(fd_path) and _dock.is_file_sync_enabled():
-					fd_ok = true
-				elif _is_gd_file(fd_path) and _dock.is_gd_sync_enabled():
-					fd_ok = true
-			if fd_ok:
+			var fd_path: String = String(action.get("data", {}).get("path", ""))
+			if _is_file_sync_permitted_for_path(fd_path):
 				_apply_file_delete(action)
 		"peer_notification":
 			# Informational packet from a sibling editor addon. No CRDT/file
@@ -1058,10 +1170,11 @@ func _on_peer_connected(peer_id: int) -> void:
 		if _interceptor:
 			_interceptor.set_scene_sync_guard()
 
-	# When hosting, send the current scene state to the new joiner, and
-	# remember it so the joiner's scene_opened for that scene is not answered
-	# with the same state a second time.
+	# When hosting, send the current scene state (and MD5 file manifest outside
+	# backend-managed GodaaS sessions) to the new joiner.
 	if _mode == "host":
+		if not _is_backend_managed_session():
+			_send_file_manifest(peer_id)
 		_send_initial_state(peer_id)
 		var sent_root := EditorInterface.get_edited_scene_root()
 		_state_sent_on_connect[peer_id] = sent_root.scene_file_path if sent_root else ""
@@ -1101,9 +1214,11 @@ func _on_peer_disconnected(peer_id: int) -> void:
 	_presence_dirty.erase(app_peer_id)
 	_peer_names.erase(app_peer_id)
 	_peer_scenes.erase(app_peer_id)
+	_peer_selections.erase(app_peer_id)
 	_peer_scripts.erase(app_peer_id)
 	_connected_transport_peer_count = maxi(_connected_transport_peer_count - 1, 0)
 	_refresh_dock_session_state()
+	update_overlays()
 	print("[%s] Peer disconnected: %s (net_id=%d)" % [PLUGIN_NAME, who, peer_id])
 
 
@@ -1138,6 +1253,55 @@ func _on_crdt_op(op: Dictionary, script_path: String) -> void:
 	_send_packet(packet)
 
 
+func _on_crdt_batch(ops: Array, script_path: String) -> void:
+	if not _has_active_session() or script_path.is_empty() or ops.is_empty():
+		return
+	var action := {
+		"type": "crdt_batch",
+		"peer_id": _local_peer_id,
+		"peer_name": _local_peer_name,
+		"timestamp": Time.get_unix_time_from_system(),
+		"node_path": script_path,
+		"data": {"ops": ops},
+	}
+	_send_packet(ActionSerializerClass.serialize(action))
+
+
+func _build_crdt_sync_action(script_path: String, state: Dictionary) -> Dictionary:
+	var action := {
+		"type": "crdt_sync",
+		"peer_id": _local_peer_id,
+		"peer_name": _local_peer_name,
+		"timestamp": Time.get_unix_time_from_system(),
+		"node_path": script_path,
+	}
+	var raw_bytes: PackedByteArray = ActionSerializerClass.serialize(state)
+	var packed: Dictionary = ActionSerializerClass.compress_bytes(raw_bytes, "json")
+	if bool(packed.get("gzip", false)):
+		action["gzip"] = true
+		action["data_gz"] = packed.get("data")
+	else:
+		action["data"] = state
+	return action
+
+
+func _decode_crdt_sync_state(action: Dictionary) -> Dictionary:
+	if bool(action.get("gzip", false)):
+		var gz_bytes = action.get("data_gz", PackedByteArray())
+		if not (gz_bytes is PackedByteArray):
+			return {}
+		var dec: Dictionary = ActionSerializerClass.decompress_bytes(
+			gz_bytes, true, FILE_SYNC_SIZE_LIMIT
+		)
+		if not bool(dec.get("ok", false)):
+			push_warning("[%s] Failed to decompress crdt_sync: %s" % [
+				PLUGIN_NAME, String(dec.get("reason", "unknown"))])
+			return {}
+		return ActionSerializerClass.deserialize(dec.get("data"))
+	var data = action.get("data", {})
+	return data if data is Dictionary else {}
+
+
 func _on_buffer_created(script_path: String) -> void:
 	if not _has_active_session():
 		return   # Not connected, nothing to sync
@@ -1155,14 +1319,7 @@ func _on_buffer_created(script_path: String) -> void:
 	var state: Dictionary = _script_sync.export_buffer(script_path)
 	if state.is_empty():
 		return
-	var sync_action := {
-		"type": "crdt_sync",
-		"peer_id": _local_peer_id,
-		"peer_name": _local_peer_name,
-		"timestamp": Time.get_unix_time_from_system(),
-		"node_path": script_path,
-		"data": state,
-	}
+	var sync_action := _build_crdt_sync_action(script_path, state)
 	_send_packet(ActionSerializerClass.serialize(sync_action))
 	print("[%s] Broadcast crdt_sync for newly created buffer: %s" % [PLUGIN_NAME, script_path])
 
@@ -1426,13 +1583,7 @@ func _send_crdt_state(target_net_id: int) -> void:
 	if _script_sync:
 		var buffers: Dictionary = _script_sync.export_all_buffers()
 		for script_path in buffers:
-			var sync_action := {
-				"type": "crdt_sync",
-				"peer_id": _local_peer_id,
-				"timestamp": Time.get_unix_time_from_system(),
-				"node_path": script_path,
-				"data": buffers[script_path],
-			}
+			var sync_action := _build_crdt_sync_action(String(script_path), buffers[script_path])
 			_send_packet_to(target_net_id, ActionSerializerClass.serialize(sync_action))
 		print("[%s] Initial sync sent: %d script buffers" % [PLUGIN_NAME, buffers.size()])
 
@@ -1632,13 +1783,145 @@ func _init_dock() -> void:
 		return
 	_dock.host_requested.connect(_do_host)
 	_dock.join_requested.connect(_do_join)
-	_dock.stop_requested.connect(_do_stop)
+	_dock.stop_requested.connect(func(): _do_stop(false))
+	_dock.copy_invite_requested.connect(_on_copy_invite_requested)
 	_dock.auth_requested.connect(_on_dock_auth_requested)
 	_dock.generate_token_requested.connect(_on_dock_generate_token_requested)
 	_dock.refresh_rooms_requested.connect(_on_dock_refresh_rooms_requested)
 	_dock.disconnect_requested.connect(_on_dock_disconnect_requested)
 	add_control_to_dock(EditorPlugin.DOCK_SLOT_RIGHT_UL, _dock)
 	_refresh_dock_session_state()
+
+
+func _get_viewport_peer_color(peer_id: String) -> Color:
+	return VIEWPORT_PEER_COLORS[absi(peer_id.hash()) % VIEWPORT_PEER_COLORS.size()]
+
+
+## Draw colored selection outlines and peer names over the 2D viewport.
+## Only redrawn when update_overlays() is called on selection or peer changes.
+func _forward_canvas_force_draw_over_viewport(overlay: Control) -> void:
+	if not _has_active_session():
+		return
+	var root := EditorInterface.get_edited_scene_root()
+	if not root:
+		return
+	var local_scene := root.scene_file_path
+	var vp := EditorInterface.get_editor_viewport_2d()
+	if not vp:
+		return
+	var font := ThemeDB.fallback_font
+	for peer_id in _peer_selections.keys():
+		if String(peer_id) == _local_peer_id:
+			continue
+		var remote_scene := String(_peer_scenes.get(peer_id, ""))
+		if not remote_scene.is_empty() and not local_scene.is_empty() \
+				and remote_scene != local_scene:
+			continue
+		var paths = _peer_selections[peer_id]
+		if not (paths is Array):
+			continue
+		var col := _get_viewport_peer_color(String(peer_id))
+		var label := _peer_display_name(String(peer_id))
+		for raw_path in paths:
+			var rel_path := String(raw_path)
+			var node: Node = root if (rel_path.is_empty() or rel_path == ".") \
+				else root.get_node_or_null(NodePath(rel_path))
+			if not (node is CanvasItem):
+				continue
+			var rect := Rect2(-12, -12, 24, 24)
+			if node is Control:
+				rect = Rect2(Vector2.ZERO, (node as Control).size)
+			elif node.has_method("get_rect"):
+				rect = node.call("get_rect")
+			var xf: Transform2D = vp.global_canvas_transform \
+				* (node as CanvasItem).get_global_transform_with_canvas()
+			var pts := PackedVector2Array([
+				xf * rect.position,
+				xf * Vector2(rect.end.x, rect.position.y),
+				xf * rect.end,
+				xf * Vector2(rect.position.x, rect.end.y),
+				xf * rect.position,
+			])
+			overlay.draw_polyline(pts, col, 2.0)
+			if font:
+				overlay.draw_string(
+					font, pts[0] + Vector2(0, -6), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, col)
+
+
+func _build_invite_link() -> String:
+	var ws_url := _current_relay_url.strip_edges()
+	if ws_url.is_empty():
+		ws_url = NETWORK_DEFAULT_WS_URL
+	var web := ws_url.replace("wss://", "https://").replace("ws://", "http://")
+	var scheme_end := web.find("://")
+	var base := web
+	if scheme_end != -1:
+		var slash_pos := web.find("/", scheme_end + 3)
+		if slash_pos != -1:
+			base = web.substr(0, slash_pos)
+	base = base.trim_suffix("/")
+	var room := _current_room.strip_edges()
+	if room.is_empty():
+		room = NETWORK_DEFAULT_WS_ROOM
+	return "%s/join/%s" % [base, room.uri_encode()]
+
+
+func _on_copy_invite_requested() -> void:
+	if not _has_active_session():
+		return
+	var link := _build_invite_link()
+	DisplayServer.clipboard_set(link)
+	if _dock and _dock.has_method("set_file_sync_status"):
+		_dock.set_file_sync_status("Invite link copied: %s" % link)
+	if Engine.is_editor_hint():
+		var toaster := EditorInterface.get_editor_toaster()
+		if toaster:
+			toaster.push_toast("Invite link copied", EditorToaster.SEVERITY_INFO, link)
+
+
+## Optional: when opened from a downloaded invite ZIP, project.godot sets
+## [godot_with_u] room="..." and server_url="...". Auto-join on startup.
+func _auto_join() -> void:
+	var room := String(ProjectSettings.get_setting("godot_with_u/room", "")).strip_edges()
+	if room.is_empty():
+		return
+	var server_url := String(
+		ProjectSettings.get_setting("godot_with_u/server_url", NETWORK_DEFAULT_WS_URL)
+	).strip_edges()
+	var peer_name := String(ProjectSettings.get_setting("godot_with_u/peer_name", "")).strip_edges()
+	if peer_name.is_empty():
+		for key in ["USER", "USERNAME"]:
+			if OS.has_environment(key):
+				var candidate := OS.get_environment(key).strip_edges()
+				if not candidate.is_empty():
+					peer_name = candidate
+					break
+	if peer_name.is_empty():
+		peer_name = "Friend"
+	await get_tree().create_timer(1.0).timeout
+	if not is_inside_tree() or _mode != "":
+		return
+	if _dock and _dock.has_method("configure_websocket_fields"):
+		_dock.configure_websocket_fields(server_url, room, peer_name)
+	_do_join({
+		"transport": NETWORK_TRANSPORT_WEBSOCKET,
+		"server_url": server_url,
+		"room": room,
+		"peer_name": peer_name,
+		"relay_auth_mode": RELAY_AUTH_NONE,
+		"ip": "127.0.0.1",
+		"port": 7654,
+	})
+
+
+## True when the current WebSocket session is authenticated against Godot Manager
+## (where the backend and ServerProjectTree already manage full project files).
+func _is_backend_managed_session() -> bool:
+	if _network_manager == null:
+		return false
+	if _network_manager.get_transport() != NETWORK_TRANSPORT_WEBSOCKET:
+		return false
+	return not _backend_token_for_relay(_current_relay_url).is_empty()
 
 
 func _teardown_dock() -> void:
@@ -1716,10 +1999,28 @@ func _get_net_id_for_peer(peer_id: String) -> int:
 
 
 # ═════════════════════════════════════════════════════════════════════
-#  File Sync
+#  File Sync (MD5 manifest initial sync + live delta sync + gzip + backup)
 # ═════════════════════════════════════════════════════════════════════
 
+func _is_file_sync_permitted_for_path(path: String) -> bool:
+	if not ActionSerializerClass.is_allowed_sync_path(path):
+		return false
+	if _dock == null:
+		return false
+	if _dock.is_all_sync_enabled():
+		return true
+	if _is_scene_file(path) and _dock.is_file_sync_enabled():
+		return true
+	if _is_gd_file(path) and _dock.is_gd_sync_enabled():
+		return true
+	return false
+
+
 func _on_filesystem_changed() -> void:
+	if _initial_sync_scan_pending:
+		_initial_sync_scan_pending = false
+		_try_open_host_scene_if_empty()
+
 	if _mode == "":
 		return
 	var all_sync: bool   = _dock != null and _dock.is_all_sync_enabled()
@@ -1732,29 +2033,18 @@ func _on_filesystem_changed() -> void:
 	var old_snapshot := _file_snapshot
 	_file_snapshot = current  # update first to prevent double-send
 	for path in current:
-		if not old_snapshot.has(path) and not _received_file_paths.has(path):
-			if all_sync:
-				_send_file_create(path)
-			elif _is_scene_file(path) and scene_sync:
-				_send_file_create(path)
-			elif _is_gd_file(path) and gd_sync:
-				_send_file_create(path)
-		elif old_snapshot.has(path) and current[path] != old_snapshot[path] \
-				and not _received_file_paths.has(path):
-			if all_sync:
-				_send_file_create(path)
-			elif _is_scene_file(path) and scene_sync:
-				_send_file_create(path)
-			elif _is_gd_file(path) and gd_sync:
-				_send_file_create(path)
+		if _received_file_paths.has(path):
+			continue
+		if not _is_file_sync_permitted_for_path(String(path)):
+			continue
+		var cur_md5: String = String(current[path].get("md5", ""))
+		var old_md5: String = String(old_snapshot[path].get("md5", "")) if old_snapshot.has(path) else ""
+		if not old_snapshot.has(path) or cur_md5 != old_md5:
+			_send_file_create(String(path))
 	for path in old_snapshot:
 		if not current.has(path) and not _received_file_paths.has(path):
-			if all_sync:
-				_send_file_delete(path)
-			elif _is_scene_file(path) and scene_sync:
-				_send_file_delete(path)
-			elif _is_gd_file(path) and gd_sync:
-				_send_file_delete(path)
+			if _is_file_sync_permitted_for_path(String(path)):
+				_send_file_delete(String(path))
 	_received_file_paths.clear()
 
 
@@ -1770,15 +2060,17 @@ func _scan_fs_dir(dir: EditorFileSystemDirectory, result: Dictionary) -> void:
 	for i in dir.get_file_count():
 		var path := dir.get_file_path(i)
 		if _should_sync_file(path):
-			result[path] = _file_snapshot_value(path)
+			result[path] = _file_snapshot_entry(path)
 	for i in dir.get_subdir_count():
 		var subdir := dir.get_subdir(i)
-		if subdir.get_name() != ".godot":
+		var sub_name := subdir.get_name()
+		if sub_name != ".godot" and sub_name != "addons" \
+				and sub_name != ".git" and not sub_name.begins_with("."):
 			_scan_fs_dir(subdir, result)
 
 
 func _should_sync_file(path: String) -> bool:
-	return not path.ends_with(".import") and not path.begins_with("res://.godot/")
+	return ActionSerializerClass.is_allowed_sync_path(path)
 
 
 func _is_scene_file(path: String) -> bool:
@@ -1795,19 +2087,145 @@ func _is_shader_file(path: String) -> bool:
 		or path.ends_with(".gdshaderinc")
 
 
-func _file_snapshot_value(path: String) -> String:
-	var modified_time := 0
-	if FileAccess.file_exists(path):
-		modified_time = int(FileAccess.get_modified_time(path))
-	var size := 0
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file:
-		size = int(file.get_length())
-		file.close()
-	return "%d:%d" % [modified_time, size]
+func _file_snapshot_entry(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {"mtime": 0, "md5": ""}
+	var mt := int(FileAccess.get_modified_time(path))
+	var recent := mt >= int(Time.get_unix_time_from_system()) - 2
+	if _file_snapshot.has(path) and _file_snapshot[path] is Dictionary:
+		var prev: Dictionary = _file_snapshot[path]
+		if int(prev.get("mtime", -1)) == mt and not recent \
+				and not String(prev.get("md5", "")).is_empty():
+			return prev
+	return {
+		"mtime": mt,
+		"md5": FileAccess.get_md5(path),
+	}
 
 
-func _send_file_create(path: String) -> void:
+func _send_file_manifest(target_net_id: int) -> void:
+	if _dock == null:
+		return
+	if not _dock.is_all_sync_enabled() and not _dock.is_file_sync_enabled() \
+			and not _dock.is_gd_sync_enabled():
+		return
+	_file_snapshot = _scan_all_files()
+	var manifest: Dictionary = {}
+	for path in _file_snapshot.keys():
+		if _is_file_sync_permitted_for_path(String(path)):
+			manifest[String(path)] = String(_file_snapshot[path].get("md5", ""))
+	var root := EditorInterface.get_edited_scene_root()
+	var host_scene := root.scene_file_path if root else ""
+	var action := {
+		"type": "file_manifest",
+		"peer_id": _local_peer_id,
+		"peer_name": _local_peer_name,
+		"timestamp": Time.get_unix_time_from_system(),
+		"data": {
+			"files": manifest,
+			"active_scene": host_scene,
+		},
+	}
+	_send_packet_to(target_net_id, ActionSerializerClass.serialize(action))
+	print("[%s] FILE SYNC: sent manifest (%d files) to net_id=%d" % [
+		PLUGIN_NAME, manifest.size(), target_net_id])
+
+
+func _handle_file_manifest(sender_net_id: int, action: Dictionary) -> void:
+	if _mode == "host" or _is_backend_managed_session():
+		return
+	var data: Dictionary = action.get("data", {})
+	var remote_files = data.get("files", {})
+	if not (remote_files is Dictionary):
+		return
+	var host_scene := String(data.get("active_scene", ""))
+	if not host_scene.is_empty():
+		_initial_sync_host_scene = host_scene
+
+	_file_snapshot = _scan_all_files()
+	var needed: Array[String] = []
+	for raw_path in remote_files.keys():
+		var path := String(raw_path)
+		if not _is_file_sync_permitted_for_path(path):
+			continue
+		if FileAccess.file_exists(path) and (
+				_should_skip_live_scene_file_write(path) or path == _local_open_script):
+			continue
+		var remote_md5 := String(remote_files[raw_path])
+		var local_md5 := String(_file_snapshot[path].get("md5", "")) if _file_snapshot.has(path) else ""
+		if local_md5 != remote_md5:
+			needed.append(path)
+			_pending_file_downloads[path] = true
+
+	if needed.is_empty():
+		if _dock and _dock.has_method("set_file_sync_status"):
+			_dock.set_file_sync_status("Files in sync")
+		_try_open_host_scene_if_empty()
+		return
+
+	if _dock and _dock.has_method("set_file_sync_status"):
+		_dock.set_file_sync_status("Syncing %d file(s)..." % needed.size())
+
+	var idx := 0
+	while idx < needed.size():
+		var batch: Array[String] = []
+		var end_idx := mini(idx + FILE_REQUEST_BATCH_SIZE, needed.size())
+		for i in range(idx, end_idx):
+			batch.append(needed[i])
+		var req := {
+			"type": "file_request",
+			"peer_id": _local_peer_id,
+			"peer_name": _local_peer_name,
+			"timestamp": Time.get_unix_time_from_system(),
+			"data": {"paths": batch},
+		}
+		if sender_net_id > 0:
+			_send_packet_to(sender_net_id, ActionSerializerClass.serialize(req))
+		else:
+			_send_packet(ActionSerializerClass.serialize(req))
+		idx = end_idx
+	print("[%s] FILE SYNC: requested %d missing/changed files from host" % [
+		PLUGIN_NAME, needed.size()])
+
+
+func _handle_file_request(sender_net_id: int, action: Dictionary) -> void:
+	if _mode != "host":
+		return
+	var paths = action.get("data", {}).get("paths", [])
+	if not (paths is Array):
+		return
+	for raw_path in paths:
+		var path := String(raw_path)
+		if not _is_file_sync_permitted_for_path(path):
+			continue
+		_send_file_create(path, sender_net_id)
+
+
+func _try_open_host_scene_if_empty() -> void:
+	if _initial_sync_host_scene.is_empty():
+		return
+	if not ActionSerializerClass.is_allowed_sync_path(_initial_sync_host_scene, ["tscn", "scn"]):
+		return
+	if EditorInterface.get_edited_scene_root() == null \
+			and FileAccess.file_exists(_initial_sync_host_scene):
+		EditorInterface.open_scene_from_path(_initial_sync_host_scene)
+		_initial_sync_host_scene = ""
+
+
+func _backup_file_before_modify(path: String) -> void:
+	if OS.get_name() == "Web" or not FileAccess.file_exists(path):
+		return
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+	var rel := path.trim_prefix("res://").trim_prefix("/")
+	var backup_root := ProjectSettings.globalize_path("user://godot_with_u_backup")
+	var dest := backup_root.path_join(stamp).path_join(rel)
+	DirAccess.make_dir_recursive_absolute(dest.get_base_dir())
+	DirAccess.copy_absolute(ProjectSettings.globalize_path(path), dest)
+
+
+func _send_file_create(path: String, target_net_id: int = 0) -> void:
+	if not ActionSerializerClass.is_allowed_sync_path(path):
+		return
 	if not FileAccess.file_exists(path):
 		return
 	var file := FileAccess.open(path, FileAccess.READ)
@@ -1820,17 +2238,31 @@ func _send_file_create(path: String) -> void:
 		return
 	var content := file.get_buffer(size)
 	file.close()
+	var packed: Dictionary = ActionSerializerClass.compress_bytes(content, path.get_extension())
+	var payload_data := {
+		"path": path,
+		"content": packed.get("data"),
+	}
+	if bool(packed.get("gzip", false)):
+		payload_data["gzip"] = true
 	var action := {
 		"type": "file_create",
 		"peer_id": _local_peer_id,
 		"timestamp": Time.get_unix_time_from_system(),
-		"data": {"path": path, "content": content},
+		"data": payload_data,
 	}
-	_send_packet(ActionSerializerClass.serialize(action))
-	print("[%s] FILE SYNC: create %s (%d bytes)" % [PLUGIN_NAME, path, size])
+	var bytes := ActionSerializerClass.serialize(action)
+	if target_net_id > 0:
+		_send_packet_to(target_net_id, bytes)
+	else:
+		_send_packet(bytes)
+	print("[%s] FILE SYNC: create %s (%d bytes%s)" % [
+		PLUGIN_NAME, path, size, " gzipped" if bool(packed.get("gzip", false)) else ""])
 
 
 func _send_file_delete(path: String) -> void:
+	if not ActionSerializerClass.is_allowed_sync_path(path):
+		return
 	var action := {
 		"type": "file_delete",
 		"peer_id": _local_peer_id,
@@ -1841,26 +2273,59 @@ func _send_file_delete(path: String) -> void:
 	print("[%s] FILE SYNC: delete %s" % [PLUGIN_NAME, path])
 
 
-func _apply_file_create(action: Dictionary) -> void:
-	var data: Dictionary = action.get("data", {})
-	var path: String = data.get("path", "")
-	var content: PackedByteArray = data.get("content", PackedByteArray())
-	if path.is_empty() or not path.begins_with("res://"):
+func _finish_pending_file_download(path: String) -> void:
+	if not _pending_file_downloads.has(path):
 		return
-	if ".." in path:
-		push_warning("[%s] Rejected file_create: suspicious path '%s'" % [PLUGIN_NAME, path])
-		return
-	_received_file_paths[path] = true
+	_pending_file_downloads.erase(path)
+	if _pending_file_downloads.is_empty():
+		if _dock and _dock.has_method("set_file_sync_status"):
+			_dock.set_file_sync_status("Files in sync")
+		_initial_sync_scan_pending = true
+		EditorInterface.get_resource_filesystem().scan()
+	elif _dock and _dock.has_method("set_file_sync_status"):
+		_dock.set_file_sync_status("Syncing %d file(s)..." % _pending_file_downloads.size())
+
+
+func _should_skip_incoming_file_write(path: String, content: PackedByteArray) -> bool:
 	if _file_content_matches(path, content):
-		_file_snapshot[path] = _file_snapshot_value(path)
+		_file_snapshot[path] = _file_snapshot_entry(path)
 		print("[%s] FILE SYNC: skipped identical write %s" % [PLUGIN_NAME, path])
-		return
+		return true
 	if _should_skip_live_scene_file_write(path):
 		print("[%s] FILE SYNC: skipped live scene write %s" % [PLUGIN_NAME, path])
-		return
+		return true
 	if _should_skip_live_text_file_write(path, content):
 		print("[%s] FILE SYNC: skipped live editor write %s" % [PLUGIN_NAME, path])
+		return true
+	return false
+
+
+func _apply_file_create(action: Dictionary) -> void:
+	var data: Dictionary = action.get("data", {})
+	var path: String = String(data.get("path", ""))
+	var raw_content = data.get("content", PackedByteArray())
+	if not (raw_content is PackedByteArray):
+		_finish_pending_file_download(path)
 		return
+	if not ActionSerializerClass.is_allowed_sync_path(path):
+		push_warning("[%s] Rejected file_create: forbidden or unsafe path '%s'" % [PLUGIN_NAME, path])
+		_finish_pending_file_download(path)
+		return
+	var dec: Dictionary = ActionSerializerClass.decompress_bytes(
+		raw_content, bool(data.get("gzip", false)), FILE_SYNC_SIZE_LIMIT
+	)
+	if not bool(dec.get("ok", false)):
+		push_warning("[%s] Rejected file_create for '%s': %s" % [
+			PLUGIN_NAME, path, String(dec.get("reason", "invalid payload"))])
+		_finish_pending_file_download(path)
+		return
+	var content: PackedByteArray = dec.get("data")
+	_received_file_paths[path] = true
+	if _should_skip_incoming_file_write(path, content):
+		_finish_pending_file_download(path)
+		return
+	if FileAccess.file_exists(path):
+		_backup_file_before_modify(path)
 	var dir_abs := ProjectSettings.globalize_path(path.get_base_dir())
 	if not DirAccess.dir_exists_absolute(dir_abs):
 		DirAccess.make_dir_recursive_absolute(dir_abs)
@@ -1868,14 +2333,16 @@ func _apply_file_create(action: Dictionary) -> void:
 	if not file:
 		push_warning("[%s] FILE SYNC: cannot write '%s'" % [PLUGIN_NAME, path])
 		_received_file_paths.erase(path)
+		_finish_pending_file_download(path)
 		return
 	file.store_buffer(content)
 	file.close()
 	EditorInterface.get_resource_filesystem().update_file(path)
-	_file_snapshot[path] = _file_snapshot_value(path)
+	_file_snapshot[path] = _file_snapshot_entry(path)
 	if _is_shader_file(path):
 		_refresh_shader_file_references(path)
 		call_deferred("_refresh_shader_file_references", path)
+	_finish_pending_file_download(path)
 	print("[%s] FILE SYNC: received create %s (%d bytes)" % [PLUGIN_NAME, path, content.size()])
 
 
@@ -1976,15 +2443,14 @@ func _replace_shader_resource_reference(value: Variant, shader: Shader,
 
 func _apply_file_delete(action: Dictionary) -> void:
 	var data: Dictionary = action.get("data", {})
-	var path: String = data.get("path", "")
-	if path.is_empty() or not path.begins_with("res://"):
-		return
-	if ".." in path:
-		push_warning("[%s] Rejected file_delete: suspicious path '%s'" % [PLUGIN_NAME, path])
+	var path: String = String(data.get("path", ""))
+	if not ActionSerializerClass.is_allowed_sync_path(path):
+		push_warning("[%s] Rejected file_delete: forbidden or unsafe path '%s'" % [PLUGIN_NAME, path])
 		return
 	_received_file_paths[path] = true
 	var abs_path := ProjectSettings.globalize_path(path)
 	if FileAccess.file_exists(path):
+		_backup_file_before_modify(path)
 		DirAccess.remove_absolute(abs_path)
 		# Clean up the .import sidecar file if present
 		var import_path := path + ".import"
@@ -2021,25 +2487,37 @@ func _relay_token(config: Dictionary) -> String:
 	return backend_token if not backend_token.is_empty() else password
 
 
+## Returns true when sending a bearer token over `relay_url` is permitted:
+## local loopback hosts may use ws:// for development; every remote host
+## must use encrypted wss:// and match either the backend host or the
+## trusted GodaaS Studio relay.
+static func is_secure_token_relay(relay_url: String, backend_url: String) -> bool:
+	var trimmed_relay := relay_url.strip_edges()
+	var lower_relay := trimmed_relay.to_lower()
+	var relay_host := _url_host(trimmed_relay)
+	if relay_host.is_empty():
+		return false
+	if LOCAL_HOSTS.has(relay_host):
+		return lower_relay.begins_with("ws://") or lower_relay.begins_with("wss://")
+	if not lower_relay.begins_with("wss://"):
+		return false
+	var clean_backend := backend_url.strip_edges().trim_suffix("/")
+	if clean_backend == "https://studio.godaas.org" \
+			and trimmed_relay == NETWORK_DEFAULT_WS_URL:
+		return true
+	return relay_host == _url_host(clean_backend)
+
+
 ## The Godot Manager token, but only for a relay run by the server that issued it
-## (same host as the backend URL), its explicit trusted relay, or this machine.
-## Any other relay could claim to need a backend login just to collect tokens,
-## so it gets "".
+## (same host as the backend URL over wss://), its explicit trusted wss:// relay,
+## or this machine. Never sends bearer credentials over plaintext ws:// to a
+## remote host.
 func _backend_token_for_relay(relay_url: String) -> String:
 	if _auth_bearer_token.is_empty() or _auth_client == null:
 		return ""
-	var relay_host := _url_host(relay_url)
-	if relay_host.is_empty():
-		return ""
-	if LOCAL_HOSTS.has(relay_host):
-		return _auth_bearer_token
 	var settings: Dictionary = _auth_client.load_settings()
-	var backend_url := String(settings.get("backend_url", "")).strip_edges().trim_suffix("/")
-	# Only this exact secure relay may receive a Studio token across domains.
-	if backend_url == "https://studio.godaas.org" \
-			and relay_url.strip_edges() == NETWORK_DEFAULT_WS_URL:
-		return _auth_bearer_token
-	if relay_host == _url_host(backend_url):
+	var backend_url := String(settings.get("backend_url", ""))
+	if is_secure_token_relay(relay_url, backend_url):
 		return _auth_bearer_token
 	return ""
 

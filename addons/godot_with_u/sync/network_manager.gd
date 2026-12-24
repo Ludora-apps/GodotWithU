@@ -34,7 +34,7 @@ const RELAY_AUTH_BACKEND := "backend"
 ## Close codes the relay uses when it refuses a join (HTTP 401 / 403 + 4000).
 const WS_CLOSE_AUTH_REQUIRED := 4401
 const WS_CLOSE_ACCESS_DENIED := 4403
-const WS_REJECTION_CODES := ["auth_required", "auth_invalid", "project_access_denied"]
+const WS_REJECTION_CODES := ["auth_required", "auth_invalid", "project_access_denied", "room_full"]
 
 var _transport: String = ""
 
@@ -216,10 +216,7 @@ func broadcast_packet(packet: PackedByteArray) -> void:
 	if packet.is_empty():
 		return
 	if packet.size() > MAX_PACKET_SIZE:
-		push_warning(
-			"[NetworkManager] Refused oversized outgoing packet: %d bytes"
-			% packet.size()
-		)
+		push_warning("[NetworkManager] Refused oversized outgoing packet: %d bytes" % packet.size())
 		return
 
 	match _transport:
@@ -238,6 +235,12 @@ func broadcast_packet(packet: PackedByteArray) -> void:
 ## Send a packet to a single specific peer (by transport-specific network ID).
 func send_to_peer(target_id: int, packet: PackedByteArray) -> void:
 	if packet.is_empty():
+		return
+	if packet.size() > MAX_PACKET_SIZE:
+		push_warning(
+			"[NetworkManager] Refused oversized packet for peer %d: %d bytes"
+			% [target_id, packet.size()]
+		)
 		return
 
 	match _transport:

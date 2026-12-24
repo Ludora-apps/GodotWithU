@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  gdlint:
+    name: Lint GDScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install gdtoolkit
+      - run: gdlint addons/godot_with_u/
+
+  relay-tests:
+    name: Relay tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund --prefix ws_server
+      - run: npm test --prefix ws_server
+
+  godot-headless:
+    name: Godot headless tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Godot 4.6
+        run: |
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          chmod +x Godot_v4.6-stable_linux.x86_64
+      - name: Run GDScript headless test suite
+        run: |
+          "$PWD/Godot_v4.6-stable_linux.x86_64" --headless --path "$PWD" --script tests/test_suite.gd

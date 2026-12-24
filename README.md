@@ -68,24 +68,30 @@ The relay lives in `ws_server/`. It is a small Node.js process:
 ```sh
 cd ws_server
 npm install
-npm start
+npm run start:open
 ```
 
-It listens on `0.0.0.0:7655` (change it with the `PORT` and `HOST` environment
-variables). In the dock, use `ws://<relay address>:7655/`, or `wss://` behind a
-TLS reverse proxy. Any path is accepted, so the proxy can mount the relay
-wherever suits you.
+Unauthenticated mode (`start:open` / `--auth none`) binds to `127.0.0.1:7655`
+by default so an open relay is never accidentally exposed on all network
+interfaces. Pass `HOST=0.0.0.0` explicitly to listen on all interfaces (and
+`PORT` to change the port). In the dock, use `ws://<relay address>:7655/`
+locally, or `wss://` behind a TLS reverse proxy.
 
 ### Choosing who may join
 
-`npm start` starts the relay **without authentication**: anyone who knows the
-URL and a room name can join. To protect it, pick another mode:
+`npm start` defaults to **`backend`** authentication so an unconfigured relay
+never starts open. Choose another mode explicitly:
 
 | Start command | Mode | Each peer needs |
 |---------------|------|-----------------|
-| `npm start` | `none` | nothing |
+| `npm run start:open` | `none` | nothing (binds `127.0.0.1` by default) |
 | `RELAY_PASSWORD=<secret> npm run start:password` | `password` | the shared password |
 | `BACKEND_BASE_URL=https://<your manager> npm run start:backend` | `backend` | a Godot Manager account that can open the room's project |
+
+HTTP diagnostics (`GET/DELETE /errors` and detailed `roomList` in `GET /health`)
+are protected by `RELAY_ADMIN_TOKEN` (`x-relay-admin-token` or
+`Authorization: Bearer`). Run `npm test` inside `ws_server/` to execute the
+relay test suite.
 
 The mode can also be set with the `RELAY_AUTH` environment variable
 (`none`, `password` or `backend`). The `--auth` option wins over it. Started as
@@ -102,14 +108,15 @@ For the password mode:
 ## Privacy
 
 The addon only contacts a Godot Manager server once you log in to one in the
-dock. Your login token is only sent to a relay on that server's host, on
-your own machine, or to `wss://synchro.godaas.org/ws-relay` when you log in
-to `https://studio.godaas.org`. Without a login, the only server the addon talks to is the
-relay you join.
+dock. Your login token is only sent over TLS (`wss://`) to a relay on that
+server's host or to `wss://synchro.godaas.org/ws-relay` when you log in to
+`https://studio.godaas.org` (plaintext `ws://` is only accepted for loopback
+addresses such as `localhost` or `127.0.0.1`). Without a login, the only server
+the addon talks to is the relay you join.
 
 ## Compatibility
 
-Godot 4.4 or later (tested on 4.4.1 and 4.6). Godot 4.3 is not supported: the
+Godot 4.4 or later (tested on 4.4, 4.6 and 4.8). Godot 4.3 is not supported: the
 plugin uses `EditorToaster`, added in 4.4.
 
 ## Contributing

@@ -2,13 +2,62 @@ const crypto = require("crypto");
 const http = require("http");
 const util = require("util");
 const { WebSocketServer, WebSocket } = require("ws");
+const { handleWeb } = require("./web");
 
-const host = process.env.HOST || "0.0.0.0";
 const port = Number(process.env.PORT || 7655);
 const RELAY_ERROR_BUFFER_SIZE = Math.max(50, Number.parseInt(process.env.RELAY_ERROR_BUFFER_SIZE || "300", 10) || 300);
 const HEARTBEAT_INTERVAL_MS = Math.max(5_000, Number.parseInt(process.env.WS_HEARTBEAT_INTERVAL_MS || "25000", 10) || 25_000);
 const HEARTBEAT_MAX_MISSED = Math.max(1, Number.parseInt(process.env.WS_HEARTBEAT_MAX_MISSED || "3", 10) || 3);
 const RELAY_EVENT_BUFFER_SIZE = Math.max(50, Number.parseInt(process.env.RELAY_EVENT_BUFFER_SIZE || "200", 10) || 200);
+const MAX_PAYLOAD_BYTES = Math.max(
+  1024 * 1024,
+  Number.parseInt(process.env.WS_MAX_PAYLOAD_BYTES || String(16 * 1024 * 1024), 10) || 16 * 1024 * 1024
+);
+const MAX_PACKET_PAYLOAD_BYTES = Math.max(
+  64 * 1024,
+  Number.parseInt(process.env.WS_MAX_PACKET_PAYLOAD_BYTES || String(8 * 1024 * 1024), 10) || 8 * 1024 * 1024
+);
+const MAX_PACKET_BASE64_LENGTH = Math.ceil((MAX_PACKET_PAYLOAD_BYTES * 4) / 3) + 4;
+const RATE_LIMIT_WINDOW_MS = Math.max(100, Number.parseInt(process.env.WS_RATE_LIMIT_WINDOW_MS || "1000", 10) || 1000);
+const RATE_LIMIT_MAX_MESSAGES = Math.max(10, Number.parseInt(process.env.WS_RATE_LIMIT_MAX_MESSAGES || "300", 10) || 300);
+const MAX_BUFFERED_AMOUNT = Math.max(
+  256 * 1024,
+  Number.parseInt(process.env.WS_MAX_BUFFERED_AMOUNT || String(16 * 1024 * 1024), 10) || 16 * 1024 * 1024
+);
+
+function resolveDefaultHost(authMode, configuredHost = process.env.HOST) {
+  const explicit = String(configuredHost || "").trim();
+  if (explicit) return explicit;
+  // Unauthenticated mode binds to loopback by default so an open relay is
+  // never accidentally exposed on all interfaces unless HOST is set explicitly.
+  return authMode === "none" ? "127.0.0.1" : "0.0.0.0";
+}
+
+function isAdminAuthorized(request) {
+  const token = String(process.env.RELAY_ADMIN_TOKEN || "").trim();
+  if (!token) {
+    return false;
+  }
+  const headerToken =
+    typeof request.headers["x-relay-admin-token"] === "string"
+      ? request.headers["x-relay-admin-token"].trim()
+      : "";
+  const authHeader =
+    typeof request.headers.authorization === "string"
+      ? request.headers.authorization.trim()
+      : "";
+  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const provided = headerToken || bearerToken;
+  if (!provided) {
+    return false;
+  }
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(token, "utf8");
+  if (a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
+}
 
 // How a peer proves it may join a room:
 //   none      anyone can join (LAN, trusted friends, local dev)
@@ -41,6 +90,7 @@ function resolveAuthMode() {
 }
 
 const AUTH_MODE = resolveAuthMode();
+const host = resolveDefaultHost(AUTH_MODE);
 const RELAY_PASSWORD = String(process.env.RELAY_PASSWORD || "");
 if (!AUTH_MODES.includes(AUTH_MODE)) {
   console.error(`[relay] unknown auth mode "${AUTH_MODE}", expected one of: ${AUTH_MODES.join(", ")}`);
@@ -58,12 +108,12 @@ function passwordMatches(candidate) {
   return crypto.timingSafeEqual(given, expected);
 }
 
-async function backendFetch(path, token) {
+async function backendFetch(reqPath, token) {
   const trimmed = typeof token === "string" ? token.trim() : "";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), AUTH_VERIFY_TIMEOUT_MS);
   try {
-    const response = await fetch(`${BACKEND_BASE_URL}${path}`, {
+    const response = await fetch(`${BACKEND_BASE_URL}${reqPath}`, {
       method: "GET",
       headers: {
         "Accept": "application/json",
@@ -83,7 +133,6 @@ async function backendFetch(path, token) {
   }
 }
 
-
 async function verifyBearerToken(token) {
   const trimmed = typeof token === "string" ? token.trim() : "";
   if (!trimmed) {
@@ -97,7 +146,6 @@ async function verifyBearerToken(token) {
   const user = result.payload && typeof result.payload === "object" ? result.payload.user : null;
   return { ok: true, user: user && typeof user === "object" ? user : {} };
 }
-
 
 // Returns { ok: true } if the user has access to the project (by id) in `room`.
 async function verifyProjectAccess(token, roomProjectId) {
@@ -250,10 +298,25 @@ function getOrCreateRoom(name) {
 
 function sendJson(socket, message) {
   if (socket.readyState !== WebSocket.OPEN) {
-    return;
+    return false;
+  }
+  if (typeof socket.bufferedAmount === "number" && socket.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+    return false;
   }
 
   socket.send(JSON.stringify(message));
+  return true;
+}
+
+function consumeRateLimit(session) {
+  const now = Date.now();
+  if (now - session.rateWindowStart >= RATE_LIMIT_WINDOW_MS) {
+    session.rateWindowStart = now;
+    session.rateWindowCount = 0;
+    session.rateLimitNotified = false;
+  }
+  session.rateWindowCount += 1;
+  return session.rateWindowCount <= RATE_LIMIT_MAX_MESSAGES;
 }
 
 function handleHeartbeatMessage(session, message) {
@@ -292,8 +355,6 @@ function leaveRoom(session) {
   room.updatedAt = nowIso();
 
   if (room.hostPeerId === session.peerId) {
-    // Hand the coordinator role to whoever is still in the room, so the
-    // session survives the host closing its editor.
     room.hostPeerId = 0;
     const nextHost = room.peers.values().next().value;
     if (nextHost) {
@@ -334,9 +395,6 @@ function leaveRoom(session) {
   session.roomName = "";
 }
 
-// Returns { ok: true } when the peer may join, otherwise the refusal to send.
-// `auth_token` carries the credential for both modes that need one: the shared
-// password, or the Godot Manager bearer token.
 async function authorizeJoin(session, message, roomName) {
   const credential = typeof message.auth_token === "string" ? message.auth_token.trim() : "";
 
@@ -377,8 +435,6 @@ async function authorizeJoin(session, message, roomName) {
 
 function rejectJoin(session, { code, closeCode, message }) {
   sendJson(session.socket, { type: "error", code, auth: AUTH_MODE, message });
-  // The close reason repeats code and mode: a client can lose the message above
-  // when the socket closes right behind it.
   try { session.socket.close(closeCode, `${code}:${AUTH_MODE}`); } catch {}
   const who = session.authUserId ? ` (user ${session.authUserId})` : "";
   console.log(`[relay] peer ${session.peerId}${who} rejected, ${code}: ${message}`);
@@ -388,91 +444,104 @@ async function handleJoinRoom(session, message) {
   if (session.roomName) {
     sendJson(session.socket, {
       type: "error",
+      code: "already_joined",
       message: "peer is already joined to a room",
     });
     return;
   }
-
-  const roomName = normalizeRoomName(message.room);
-
-  const authorization = await authorizeJoin(session, message, roomName);
-  if (!authorization.ok) {
-    rejectJoin(session, authorization);
-    return;
-  }
-
-  const requestedRole = message.role === "host" ? "host" : "client";
-  const room = getOrCreateRoom(roomName);
-
-  // Store optional display name sent by the client
-  const rawName = typeof message.peer_name === "string" ? message.peer_name.trim().slice(0, 64) : "";
-  if (rawName) session.displayName = rawName;
-  if (!session.displayName) {
-    session.displayName = session.authUserName || session.authUserEmail || session.authUserId || "";
-  }
-
-  if (requestedRole === "host" && room.hostPeerId !== 0 && room.hostPeerId !== session.peerId) {
+  if (session.joining) {
     sendJson(session.socket, {
       type: "error",
-      message: `room "${room.name}" already has a host`,
+      code: "join_in_progress",
+      message: "a room join is already in progress for this connection",
     });
     return;
   }
 
-  const existingPeerIds = Array.from(room.peers.keys());
-  // An empty room has no coordinator: whoever arrives first takes the role,
-  // even when it only asked to join. Peers no longer need to agree in advance
-  // on who presses Host.
-  const role = room.hostPeerId === 0 ? "host" : requestedRole;
+  session.joining = true;
+  try {
+    const roomName = normalizeRoomName(message.room);
 
-  room.peers.set(session.peerId, session);
-  session.roomName = room.name;
-  session.role = role;
-  session.lastSeenAt = nowIso();
-  room.updatedAt = session.lastSeenAt;
-
-  if (role === "host") {
-    room.hostPeerId = session.peerId;
-  }
-
-  sendJson(session.socket, {
-    type: "welcome",
-    peer_id: session.peerId,
-    room: room.name,
-    host_peer_id: room.hostPeerId,
-    role,
-    auth: AUTH_MODE,
-    heartbeat_interval_ms: HEARTBEAT_INTERVAL_MS,
-    // Send existing peers with their names so late joiners can populate their map
-    peers: existingPeerIds.map((pid) => {
-      const p = room.peers.get(pid);
-      return p && p.displayName ? { peer_id: pid, peer_name: p.displayName } : pid;
-    }),
-  });
-
-  for (const peerId of existingPeerIds) {
-    const peer = room.peers.get(peerId);
-    if (!peer) {
-      continue;
+    const authorization = await authorizeJoin(session, message, roomName);
+    if (!authorization.ok) {
+      rejectJoin(session, authorization);
+      return;
     }
 
-    sendJson(peer.socket, {
-      type: "peer_connected",
-      peer_id: session.peerId,
-      ...(session.displayName ? { peer_name: session.displayName } : {}),
-    });
-  }
+    if (session.socket.readyState !== WebSocket.OPEN || session.roomName) {
+      return;
+    }
 
-  console.log(
-    `[relay] peer ${session.peerId} joined room "${room.name}" as ${role}`
-  );
-  pushRelayEvent({
-    type: "join",
-    room: room.name,
-    peerId: session.peerId,
-    role,
-    displayName: getSessionDisplayName(session),
-  });
+    const requestedRole = message.role === "host" ? "host" : "client";
+    const room = getOrCreateRoom(roomName);
+
+    const rawName = typeof message.peer_name === "string" ? message.peer_name.trim().slice(0, 64) : "";
+    if (rawName) session.displayName = rawName;
+    if (!session.displayName) {
+      session.displayName = session.authUserName || session.authUserEmail || session.authUserId || "";
+    }
+
+    if (requestedRole === "host" && room.hostPeerId !== 0 && room.hostPeerId !== session.peerId) {
+      sendJson(session.socket, {
+        type: "error",
+        message: `room "${room.name}" already has a host`,
+      });
+      return;
+    }
+
+    const existingPeerIds = Array.from(room.peers.keys());
+    const role = room.hostPeerId === 0 ? "host" : requestedRole;
+
+    room.peers.set(session.peerId, session);
+    session.roomName = room.name;
+    session.role = role;
+    session.lastSeenAt = nowIso();
+    room.updatedAt = session.lastSeenAt;
+
+    if (role === "host") {
+      room.hostPeerId = session.peerId;
+    }
+
+    sendJson(session.socket, {
+      type: "welcome",
+      peer_id: session.peerId,
+      room: room.name,
+      host_peer_id: room.hostPeerId,
+      role,
+      auth: AUTH_MODE,
+      heartbeat_interval_ms: HEARTBEAT_INTERVAL_MS,
+      peers: existingPeerIds.map((pid) => {
+        const p = room.peers.get(pid);
+        return p && p.displayName ? { peer_id: pid, peer_name: p.displayName } : pid;
+      }),
+    });
+
+    for (const peerId of existingPeerIds) {
+      const peer = room.peers.get(peerId);
+      if (!peer) {
+        continue;
+      }
+
+      sendJson(peer.socket, {
+        type: "peer_connected",
+        peer_id: session.peerId,
+        ...(session.displayName ? { peer_name: session.displayName } : {}),
+      });
+    }
+
+    console.log(
+      `[relay] peer ${session.peerId} joined room "${room.name}" as ${role}`
+    );
+    pushRelayEvent({
+      type: "join",
+      room: room.name,
+      peerId: session.peerId,
+      role,
+      displayName: getSessionDisplayName(session),
+    });
+  } finally {
+    session.joining = false;
+  }
 }
 
 function handlePacket(session, message) {
@@ -488,6 +557,16 @@ function handlePacket(session, message) {
     sendJson(session.socket, {
       type: "error",
       message: "packet payload must be a base64 string",
+    });
+    return;
+  }
+
+  if (message.payload.length > MAX_PACKET_BASE64_LENGTH) {
+    sendJson(session.socket, {
+      type: "error",
+      code: "payload_too_large",
+      max_bytes: MAX_PACKET_PAYLOAD_BYTES,
+      message: `packet payload exceeds limit (${MAX_PACKET_PAYLOAD_BYTES} bytes)`,
     });
     return;
   }
@@ -526,66 +605,84 @@ function handlePacket(session, message) {
 }
 
 const httpServer = http.createServer((request, response) => {
-  if (request.url === "/errors" && request.method === "DELETE") {
-    relayErrors.length = 0;
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ ok: true }));
-    return;
-  }
+  if (request.url && request.url.startsWith("/errors")) {
+    if (!isAdminAuthorized(request)) {
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ ok: false, error: "forbidden" }));
+      return;
+    }
 
-  if (request.url && request.url.startsWith("/errors") && request.method === "GET") {
-    const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
-    const limit = Math.min(500, Math.max(1, Number.parseInt(url.searchParams.get("limit") || "200", 10) || 200));
-    const items = relayErrors.slice(-limit).reverse();
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({
-      ok: true,
-      items,
-      total: relayErrors.length,
-      bufferSize: RELAY_ERROR_BUFFER_SIZE,
-    }));
-    return;
+    if (request.url === "/errors" && request.method === "DELETE") {
+      relayErrors.length = 0;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (request.method === "GET") {
+      const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+      const limit = Math.min(500, Math.max(1, Number.parseInt(url.searchParams.get("limit") || "200", 10) || 200));
+      const items = relayErrors.slice(-limit).reverse();
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        ok: true,
+        items,
+        total: relayErrors.length,
+        bufferSize: RELAY_ERROR_BUFFER_SIZE,
+      }));
+      return;
+    }
   }
 
   if (request.url === "/health") {
-    const roomList = [];
-    for (const [name, room] of rooms.entries()) {
-      const peers = [];
-      for (const [pid, peer] of room.peers.entries()) {
-        peers.push({
-          peerId: pid,
-          displayName: getSessionDisplayName(peer) || null,
-          role: peer.role || (room.hostPeerId === pid ? "host" : "client"),
-          authUserId: peer.authUserId || null,
-          authUserEmail: peer.authUserEmail || null,
-          connectedAt: peer.connectedAt || null,
-          lastSeenAt: peer.lastSeenAt || peer.connectedAt || null,
-          remoteAddress: peer.remoteAddress || null,
-        });
-      }
-      roomList.push({
-        name,
-        peerCount: room.peers.size,
-        hostPeerId: room.hostPeerId,
-        createdAt: room.createdAt || null,
-        updatedAt: room.updatedAt || null,
-        peers,
-      });
-    }
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({
+    const publicHealth = {
       ok: true,
       rooms: rooms.size,
-      roomList,
-      recentErrors: relayErrors.slice(-100),
-      errorCount: relayErrors.length,
-      errorBufferSize: RELAY_ERROR_BUFFER_SIZE,
-      recentEvents: relayEvents.slice(-100),
-      eventBufferSize: RELAY_EVENT_BUFFER_SIZE,
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       heartbeatMaxMissed: HEARTBEAT_MAX_MISSED,
       auth: AUTH_MODE,
-    }));
+    };
+    if (isAdminAuthorized(request)) {
+      const roomList = [];
+      for (const [name, room] of rooms.entries()) {
+        const peers = [];
+        for (const [pid, peer] of room.peers.entries()) {
+          peers.push({
+            peerId: pid,
+            displayName: getSessionDisplayName(peer) || null,
+            role: peer.role || (room.hostPeerId === pid ? "host" : "client"),
+            authUserId: peer.authUserId || null,
+            authUserEmail: peer.authUserEmail || null,
+            connectedAt: peer.connectedAt || null,
+            lastSeenAt: peer.lastSeenAt || peer.connectedAt || null,
+            remoteAddress: peer.remoteAddress || null,
+          });
+        }
+        roomList.push({
+          name,
+          peerCount: room.peers.size,
+          hostPeerId: room.hostPeerId,
+          createdAt: room.createdAt || null,
+          updatedAt: room.updatedAt || null,
+          peers,
+        });
+      }
+      Object.assign(publicHealth, {
+        roomList,
+        recentErrors: relayErrors.slice(-100),
+        errorCount: relayErrors.length,
+        errorBufferSize: RELAY_ERROR_BUFFER_SIZE,
+        recentEvents: relayEvents.slice(-100),
+        eventBufferSize: RELAY_EVENT_BUFFER_SIZE,
+      });
+    }
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(publicHealth));
+    return;
+  }
+
+  const inviteWebEnabled = AUTH_MODE === "none" || process.env.RELAY_ENABLE_INVITE_WEB === "1";
+  if (inviteWebEnabled && handleWeb(request, response)) {
     return;
   }
 
@@ -593,7 +690,7 @@ const httpServer = http.createServer((request, response) => {
   response.end("GodotWithU WebSocket relay is running.\n");
 });
 
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_PAYLOAD_BYTES });
 wss.on("error", (error) => {
   pushRelayError({
     message: "Relay WebSocket server error",
@@ -610,11 +707,15 @@ wss.on("connection", (socket, request) => {
     socket,
     peerId: nextPeerId++,
     roomName: "",
+    joining: false,
     role: "client",
     displayName: "",
     authUserId: "",
     authUserEmail: "",
     authUserName: "",
+    rateWindowStart: Date.now(),
+    rateWindowCount: 0,
+    rateLimitNotified: false,
     connectedAt: nowIso(),
     lastSeenAt: nowIso(),
     remoteAddress: request.socket.remoteAddress || "",
@@ -632,6 +733,18 @@ wss.on("connection", (socket, request) => {
     socket.isAlive = true;
     socket.missedPongs = 0;
     session.lastSeenAt = nowIso();
+
+    if (!consumeRateLimit(session)) {
+      if (!session.rateLimitNotified) {
+        session.rateLimitNotified = true;
+        sendJson(socket, {
+          type: "error",
+          code: "rate_limited",
+          message: `rate limit exceeded (${RATE_LIMIT_MAX_MESSAGES} messages per ${RATE_LIMIT_WINDOW_MS}ms)`,
+        });
+      }
+      return;
+    }
 
     if (isBinary) {
       sendJson(socket, {
@@ -657,11 +770,9 @@ wss.on("connection", (socket, request) => {
         handleJoinRoom(session, message);
         break;
       case "announce_name": {
-        // A peer announcing its display name after welcome (for peers already in room)
         const name = typeof message.peer_name === "string" ? message.peer_name.trim().slice(0, 64) : "";
         if (name) {
           session.displayName = name;
-          // Broadcast updated name to all other peers in the same room
           if (session.roomName) {
             const room = rooms.get(session.roomName);
             if (room) {
@@ -740,12 +851,28 @@ const heartbeatInterval = setInterval(() => {
 
 wss.on("close", () => clearInterval(heartbeatInterval));
 
-httpServer.listen(port, host, () => {
-  console.log(`[relay] listening on ws://${host}:${port}`);
-  const authDescriptions = {
-    none: "none, anyone can join",
-    password: "password, peers send RELAY_PASSWORD",
-    backend: `backend, Godot Manager accounts checked against ${BACKEND_BASE_URL}`,
-  };
-  console.log(`[relay] auth: ${authDescriptions[AUTH_MODE]}`);
-});
+if (require.main === module) {
+  httpServer.listen(port, host, () => {
+    console.log(`[relay] listening on ws://${host}:${port}`);
+    const authDescriptions = {
+      none: "none, anyone can join",
+      password: "password, peers send RELAY_PASSWORD",
+      backend: `backend, Godot Manager accounts checked against ${BACKEND_BASE_URL}`,
+    };
+    console.log(`[relay] auth: ${authDescriptions[AUTH_MODE]}`);
+  });
+}
+
+module.exports = {
+  httpServer,
+  wss,
+  rooms,
+  AUTH_MODE,
+  MAX_PAYLOAD_BYTES,
+  MAX_PACKET_PAYLOAD_BYTES,
+  MAX_PACKET_BASE64_LENGTH,
+  RATE_LIMIT_WINDOW_MS,
+  RATE_LIMIT_MAX_MESSAGES,
+  MAX_BUFFERED_AMOUNT,
+  resolveDefaultHost,
+};

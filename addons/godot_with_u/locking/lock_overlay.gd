@@ -19,7 +19,9 @@ const XOGOT_FALLBACK_SETTING := "godot_with_u/xogot_fallback"
 const XOGOT_FALLBACK_ENV := "GODOT_WITH_U_XOGOT"
 ## Red warning background applied to locked nodes in the SceneTree dock.
 const LOCK_TINT := Color(1.0, 0.12, 0.10, 0.34)
-const LOCK_OVERLAY_TINT := Color(1.0, 0.08, 0.06, 0.28)
+const LOCK_OVERLAY_TINT := Color(1.0, 0.08, 0.06, 0.24)
+const BADGE_BG := Color(0.75, 0.12, 0.10, 0.90)
+const BADGE_FG := Color(1.0, 1.0, 1.0, 0.96)
 
 
 class LockHighlightOverlay:
@@ -29,10 +31,7 @@ class LockHighlightOverlay:
 
 	func _ready() -> void:
 		mouse_filter = Control.MOUSE_FILTER_IGNORE
-		set_process(true)
-
-	func _process(_delta: float) -> void:
-		queue_redraw()
+		set_process(false)
 
 	func _draw() -> void:
 		if source and source.has_method("_draw_tree_lock_highlights"):
@@ -40,8 +39,10 @@ class LockHighlightOverlay:
 
 var _lock_manager: RefCounted   ## LockManager
 var _editor_plugin: EditorPlugin
-var _decorated_nodes: Dictionary = {}   ## node_path → original_name
-var _scene_tree_widget: Tree = null    ## cached SceneTree dock Tree widget
+var _decorated_nodes: Dictionary = {}   ## node_path → original_name (Xogot native-tree only)
+var _tinted_paths: Dictionary = {}      ## node_path → true (desktop/web TreeItems)
+var _scene_tree_widget: Tree = null     ## cached SceneTree dock Tree widget
+var _connected_tree: Tree = null
 var _highlight_overlay: Control = null
 var _highlighted_paths: Array[String] = []
 var _uses_native_xogot_tree: bool = false
@@ -66,11 +67,13 @@ func init(plugin: EditorPlugin, lock_manager: RefCounted) -> void:
 
 func teardown() -> void:
 	_active = false
-	# Restore all decorated node names
+	# Restore any Xogot-decorated node names and clear desktop tints
 	_clear_all_decorations()
+	_disconnect_tree_signals()
 	_remove_highlight_overlay()
 	if _lock_manager and _lock_manager.locks_changed.is_connected(_on_locks_changed):
 		_lock_manager.locks_changed.disconnect(_on_locks_changed)
+	_scene_tree_widget = null
 	print("[%s] Overlay removed." % TAG)
 
 
@@ -91,15 +94,28 @@ func _on_locks_changed() -> void:
 	var to_remove: Array[String] = []
 	for path in _decorated_nodes.keys():
 		if path not in locked_paths:
-			to_remove.append(path)
-
+			to_remove.append(str(path))
 	for path in to_remove:
 		_undecorate(root, path)
 
-	# Add decorations to newly locked nodes
+	var tints_to_clear: Array[String] = []
+	for path in _tinted_paths.keys():
+		if path not in locked_paths:
+			tints_to_clear.append(str(path))
+	for path in tints_to_clear:
+		_tint_tree_item(path, false)
+		_tinted_paths.erase(path)
+
+	# On Xogot (no Godot Tree widget), fall back to node-name markers.
+	# On desktop and Web editors, never mutate target.name: tint + draw overlay badge.
 	for path in locked_paths:
-		if path not in _decorated_nodes:
-			_decorate(root, path)
+		var p := str(path)
+		if _uses_native_xogot_tree:
+			if p not in _decorated_nodes:
+				_decorate(root, p)
+		else:
+			_tinted_paths[p] = true
+			_tint_tree_item(p, true)
 
 	_refresh_tree_tints(locked_paths)
 	call_deferred("_refresh_tree_tints_from_manager")
@@ -133,6 +149,8 @@ func _undecorate(root: Node, node_path: String) -> void:
 	if not _decorated_nodes.has(node_path): return
 
 	var original_name: String = _decorated_nodes[node_path]
+	# The node might have been deleted or the path might have changed
+	# because we renamed it — try finding by the decorated name.
 	var target := root.get_node_or_null(NodePath(node_path))
 	if not target:
 		# Try every lock decoration supported by desktop and Xogot.
@@ -151,7 +169,11 @@ func _undecorate(root: Node, node_path: String) -> void:
 
 func _clear_all_decorations() -> void:
 	_highlighted_paths.clear()
+	for path in _tinted_paths.keys():
+		_tint_tree_item(str(path), false)
+	_tinted_paths.clear()
 	if _highlight_overlay and is_instance_valid(_highlight_overlay):
+		_highlight_overlay.visible = false
 		_highlight_overlay.queue_redraw()
 
 	var root := EditorInterface.get_edited_scene_root()
@@ -202,7 +224,9 @@ func _refresh_tree_tints(locked_paths: Array) -> void:
 	if tree:
 		_ensure_highlight_overlay(tree)
 	if _highlight_overlay and is_instance_valid(_highlight_overlay):
-		_highlight_overlay.queue_redraw()
+		_highlight_overlay.visible = not _highlighted_paths.is_empty()
+		if _highlight_overlay.visible:
+			_highlight_overlay.queue_redraw()
 	for path in _highlighted_paths:
 		_tint_tree_item(path, true)
 
@@ -265,6 +289,7 @@ func _find_decorated_node(root: Node, node_path: String,
 
 
 func _ensure_highlight_overlay(tree: Tree) -> void:
+	_connect_tree_signals(tree)
 	if _highlight_overlay and is_instance_valid(_highlight_overlay):
 		if _highlight_overlay.get_parent() == tree:
 			_highlight_overlay.move_to_front()
@@ -274,6 +299,7 @@ func _ensure_highlight_overlay(tree: Tree) -> void:
 	var overlay := LockHighlightOverlay.new()
 	overlay.name = "GodotWithULockHighlightOverlay"
 	overlay.source = self
+	overlay.visible = not _highlighted_paths.is_empty()
 	_highlight_overlay = overlay
 	tree.add_child(_highlight_overlay)
 	_highlight_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -287,7 +313,66 @@ func _remove_highlight_overlay() -> void:
 	_highlight_overlay = null
 
 
+func _connect_tree_signals(tree: Tree) -> void:
+	if _connected_tree == tree and is_instance_valid(tree):
+		return
+	_disconnect_tree_signals()
+	_connected_tree = tree
+	if not tree or not is_instance_valid(tree):
+		return
+	if not tree.resized.is_connected(_request_overlay_redraw):
+		tree.resized.connect(_request_overlay_redraw)
+	if not tree.item_collapsed.is_connected(_on_tree_item_collapsed):
+		tree.item_collapsed.connect(_on_tree_item_collapsed)
+	var v_bar := _find_scroll_bar(tree, true)
+	if v_bar and not v_bar.value_changed.is_connected(_on_tree_scrolled):
+		v_bar.value_changed.connect(_on_tree_scrolled)
+	var h_bar := _find_scroll_bar(tree, false)
+	if h_bar and not h_bar.value_changed.is_connected(_on_tree_scrolled):
+		h_bar.value_changed.connect(_on_tree_scrolled)
+
+
+func _disconnect_tree_signals() -> void:
+	if _connected_tree and is_instance_valid(_connected_tree):
+		if _connected_tree.resized.is_connected(_request_overlay_redraw):
+			_connected_tree.resized.disconnect(_request_overlay_redraw)
+		if _connected_tree.item_collapsed.is_connected(_on_tree_item_collapsed):
+			_connected_tree.item_collapsed.disconnect(_on_tree_item_collapsed)
+		var v_bar := _find_scroll_bar(_connected_tree, true)
+		if v_bar and v_bar.value_changed.is_connected(_on_tree_scrolled):
+			v_bar.value_changed.disconnect(_on_tree_scrolled)
+		var h_bar := _find_scroll_bar(_connected_tree, false)
+		if h_bar and h_bar.value_changed.is_connected(_on_tree_scrolled):
+			h_bar.value_changed.disconnect(_on_tree_scrolled)
+	_connected_tree = null
+
+
+func _find_scroll_bar(tree: Tree, vertical: bool) -> ScrollBar:
+	for child in tree.get_children():
+		if vertical and child is VScrollBar:
+			return child as ScrollBar
+		if not vertical and child is HScrollBar:
+			return child as ScrollBar
+	return null
+
+
+func _on_tree_scrolled(_value: float) -> void:
+	_request_overlay_redraw()
+
+
+func _on_tree_item_collapsed(_item: TreeItem) -> void:
+	_request_overlay_redraw()
+
+
+func _request_overlay_redraw() -> void:
+	if _highlight_overlay and is_instance_valid(_highlight_overlay) \
+			and not _highlighted_paths.is_empty():
+		_highlight_overlay.queue_redraw()
+
+
 func _draw_tree_lock_highlights(overlay: Control) -> void:
+	if _highlighted_paths.is_empty():
+		return
 	if not overlay or not is_instance_valid(overlay):
 		return
 	var tree := overlay.get_parent() as Tree
@@ -296,6 +381,10 @@ func _draw_tree_lock_highlights(overlay: Control) -> void:
 	var root_item := tree.get_root()
 	if not root_item:
 		return
+
+	var font: Font = tree.get_theme_font("font", "Tree")
+	var font_size: int = maxi(10, tree.get_theme_font_size("font_size", "Tree") - 1)
+	var scroll := tree.get_scroll() if tree.has_method("get_scroll") else Vector2.ZERO
 
 	for path in _highlighted_paths:
 		var item := _find_tree_item_for_path(root_item, path)
@@ -308,9 +397,44 @@ func _draw_tree_lock_highlights(overlay: Control) -> void:
 			rect = tree.get_item_area_rect(item, 0)
 		if rect.size.y <= 0.0:
 			continue
+		rect.position -= scroll
+		if rect.end.y < 0.0 or rect.position.y > overlay.size.y:
+			continue
 		rect.position.x = 0.0
 		rect.size.x = overlay.size.x
 		overlay.draw_rect(rect, LOCK_OVERLAY_TINT, true)
+
+		if font:
+			var owner_label := ""
+			if _lock_manager:
+				if _lock_manager.has_method("get_lock_owner_display_name"):
+					owner_label = String(_lock_manager.get_lock_owner_display_name(path))
+				else:
+					owner_label = String(_lock_manager.get_lock_owner(path))
+			owner_label = owner_label.strip_edges()
+			if owner_label.length() > 14:
+				owner_label = owner_label.substr(0, 11) + "..."
+			var badge_text := "🔒 " + owner_label if not owner_label.is_empty() else "🔒"
+			var text_size := font.get_string_size(
+				badge_text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size)
+			var pad_x := 6.0
+			var badge_w := text_size.x + pad_x * 2.0
+			var badge_h := minf(rect.size.y - 2.0, float(font_size) + 6.0)
+			var badge_x := maxf(4.0, overlay.size.x - badge_w - 18.0)
+			var badge_y := rect.position.y + (rect.size.y - badge_h) * 0.5
+			overlay.draw_rect(Rect2(badge_x, badge_y, badge_w, badge_h), BADGE_BG, true)
+			var ascent := font.get_ascent(font_size)
+			var descent := font.get_descent(font_size)
+			var baseline_y := badge_y + (badge_h + ascent - descent) * 0.5
+			overlay.draw_string(
+				font,
+				Vector2(badge_x + pad_x, baseline_y),
+				badge_text,
+				HORIZONTAL_ALIGNMENT_LEFT,
+				-1,
+				font_size,
+				BADGE_FG
+			)
 
 
 func _decorated_path_for(node_path: String) -> String:
